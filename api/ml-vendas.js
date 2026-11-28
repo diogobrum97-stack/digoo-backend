@@ -2214,7 +2214,7 @@ Responda APENAS com JSON array:
     // O período anterior é reconstruído pelos pedidos: a sequência de vendas logo antes do início
     // da promo atual com o mesmo preço unitário (tolerância de 1%) = o preço que valia antes.
     try {
-      const { itens, token: tokenV } = req.body || {};
+      const { itens, token: tokenV, conta: contaV } = req.body || {};
       if (!tokenV || !Array.isArray(itens) || !itens.length) return res.status(400).json({ ok: false, error: "token e itens obrigatórios" });
       const H = { Authorization: `Bearer ${tokenV}` };
       const DIA = 24 * 60 * 60 * 1000;
@@ -2259,6 +2259,7 @@ Responda APENAS com JSON array:
       }
 
       const r1 = (n) => Math.round(n * 10) / 10;
+      const rTaxa = (n) => n < 1 ? Math.round(n * 100) / 100 : r1(n); // giro baixo precisa de 2 casas
       const mesmoPreco = (a, b) => a > 0 && b > 0 && Math.abs(a - b) / b <= 0.01;
       const fbUrl = process.env.FIREBASE_URL;
       const resultado = {};
@@ -2280,7 +2281,7 @@ Responda APENAS com JSON array:
         const receita = durante.reduce((s, v) => s + v.qty * v.preco, 0);
         const diasAtivoDec = Math.max(0, (agora - ini) / DIA);
         const diasAtivo = Math.max(1, diasAtivoDec);
-        const mediaDia = r1(qtdDurante / diasAtivo);
+        const mediaDia = rTaxa(qtdDurante / diasAtivo);
 
         // Período anterior: agrupa as vendas antes do início em sequências de mesmo preço (mais recente
         // primeiro). Sequências com menos de 3 dias (ex.: Black Friday, oferta relâmpago) são puladas e
@@ -2293,9 +2294,12 @@ Responda APENAS com JSON array:
           if (ult && mesmoPreco(v.preco, ult.preco)) ult.vendas.push(v);
           else seqs.push({ preco: v.preco, vendas: [v] });
         }
-        let fimTs = ini; // cada sequência vai da sua venda mais antiga até o começo da sequência seguinte
-        seqs.forEach(sq => {
-          sq.de = sq.vendas[sq.vendas.length - 1].ts;
+        // Cada sequência começa logo depois da última venda no preço anterior (não na sua 1ª venda,
+        // senão produto de giro baixo fica com período curto demais); a mais antiga começa no limite da janela.
+        let fimTs = ini;
+        seqs.forEach((sq, i) => {
+          const maisVelha = seqs[i + 1];
+          sq.de = maisVelha ? maisVelha.vendas[0].ts + 1 : ini - LOOKBACK_DIAS * DIA;
           sq.ate = fimTs;
           sq.dias = (sq.ate - sq.de) / DIA;
           sq.qtd = sq.vendas.reduce((s, v) => s + v.qty, 0);
@@ -2309,7 +2313,7 @@ Responda APENAS com JSON array:
           const diasAnt = Math.max(1, sq.dias);
           anterior = {
             vendas: sq.qtd,
-            media_dia: r1(sq.qtd / diasAnt),
+            media_dia: rTaxa(sq.qtd / diasAnt),
             dias: Math.round(diasAnt),
             de: new Date(sq.de).toISOString(),
             ate: new Date(sq.ate - 1).toISOString(),
@@ -2353,6 +2357,51 @@ Responda APENAS com JSON array:
               body: JSON.stringify(dados)
             });
           } catch(e) {}
+        }
+      }
+
+      // Líquido (já sem tarifa e frete do ML) por período, a partir do resumo diário /vendas_dia/{conta}/{data}.
+      // O custo do Bling é aplicado no OPS. Dias sem resumo (ou com venda sem líquido) ficam de fora e são contados.
+      if (fbUrl && (contaV === "filial" || contaV === "matriz")) {
+        const diaSP = (ts) => new Date(ts - 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+        const periodos = []; // { itemId, chave, de, ate }
+        for (const [itemId, d] of Object.entries(resultado)) {
+          if (!d.start_date) continue;
+          const iniTs = new Date(d.start_date).getTime();
+          periodos.push({ itemId, chave: "atual", de: diaSP(iniTs), ate: diaSP(agora) });
+          if (d.anterior) periodos.push({ itemId, chave: "anterior", de: diaSP(new Date(d.anterior.de).getTime()), ate: diaSP(new Date(d.anterior.ate).getTime()) });
+        }
+        if (periodos.length) {
+          const dias = [];
+          const minDe = periodos.map(p => p.de).sort()[0];
+          const hojeSP = diaSP(agora);
+          for (let t = Date.parse(minDe + "T12:00:00Z"); ; t += DIA) { const dd = new Date(t).toISOString().slice(0, 10); if (dd > hojeSP) break; dias.push(dd); }
+          const porDia = {};
+          for (let i = 0; i < dias.length; i += 10) {
+            await Promise.all(dias.slice(i, i + 10).map(async dd => {
+              try { porDia[dd] = await fetch(`${fbUrl}/vendas_dia/${contaV}/${dd}/por_item.json`).then(r => r.json()); } catch (e) { porDia[dd] = null; }
+            }));
+          }
+          for (const p of periodos) {
+            const m = { u: 0, liquido: 0, dias_ok: 0, dias_total: 0 };
+            for (const dd of dias) {
+              if (dd < p.de || dd > p.ate) continue;
+              m.dias_total++;
+              const pi = porDia[dd];
+              if (!pi) continue;                        // dia sem resumo
+              const x = pi[p.itemId];
+              if (x && x.sem_liquido) continue;         // venda sem líquido nesse dia: não dá pra confiar
+              m.dias_ok++;
+              if (x) { m.u += x.u || 0; m.liquido += x.liquido || 0; }
+            }
+            m.liquido = Math.round(m.liquido * 100) / 100;
+            const alvo = resultado[p.itemId];
+            alvo.margem = alvo.margem || {};
+            alvo.margem[p.chave] = m;
+          }
+          if (fbUrl) for (const [itemId, d] of Object.entries(resultado)) if (d.margem) {
+            try { await fetch(`${fbUrl}/promocoes_vendas/${itemId}/margem.json`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(d.margem) }); } catch (e) {}
+          }
         }
       }
 
