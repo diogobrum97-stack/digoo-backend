@@ -2262,6 +2262,18 @@ Responda APENAS com JSON array:
       const r1 = (n) => Math.round(n * 10) / 10;
       const rTaxa = (n) => n < 1 ? Math.round(n * 100) / 100 : r1(n); // giro baixo precisa de 2 casas
       const mesmoPreco = (a, b) => a > 0 && b > 0 && Math.abs(a - b) / b <= 0.01;
+      // Black Friday = 4ª sexta de novembro; a semana antes e 3 dias depois vendem fora do normal.
+      // Devolve a fração do período que caiu nessa janela (0 a 1), pra pesar menos na estimativa.
+      const tocaBF = (de, ate) => {
+        if (!(ate > de)) return 0;
+        let dentro = 0;
+        for (const ano of new Set([new Date(de).getUTCFullYear(), new Date(ate).getUTCFullYear()])) {
+          const nov1 = Date.UTC(ano, 10, 1, 12);
+          const bf = nov1 + ((5 - new Date(nov1).getUTCDay() + 7) % 7) * DIA + 21 * DIA;
+          dentro += Math.max(0, Math.min(ate, bf + 3 * DIA) - Math.max(de, bf - 7 * DIA));
+        }
+        return Math.round(Math.min(1, dentro / (ate - de)) * 100) / 100;
+      };
       const fbUrl = process.env.FIREBASE_URL;
       const resultado = {};
 
@@ -2345,6 +2357,14 @@ Responda APENAS com JSON array:
           aguardando: diasAtivoDec < 3,
           start_date: new Date(ini).toISOString(),
           anterior,
+          // Todas as faixas de preço da janela (mais recente primeiro), para a sugestão de preço:
+          // a promo atual + cada sequência de vendas com o mesmo preço. `bf` = encostou na Black Friday.
+          historico: [
+            ...(qtdDurante > 0 ? [{ preco: Math.round(receita / qtdDurante * 100) / 100, vendas: qtdDurante, dias: r1(diasAtivo),
+              de: new Date(ini).toISOString(), ate: new Date(agora).toISOString(), atual: true, bf: tocaBF(ini, agora) }] : []),
+            ...seqs.map(sq => ({ preco: Math.round(sq.preco * 100) / 100, vendas: sq.qtd, dias: r1(Math.max(0, sq.dias)),
+              de: new Date(sq.de).toISOString(), ate: new Date(sq.ate - 1).toISOString(), bf: tocaBF(sq.de, sq.ate) })),
+          ],
           tendencia,
           truncado,
           atualizado: new Date().toISOString(),
@@ -2384,7 +2404,7 @@ Responda APENAS com JSON array:
             }));
           }
           for (const p of periodos) {
-            const m = { u: 0, liquido: 0, dias_ok: 0, dias_total: 0 };
+            const m = { u: 0, liquido: 0, bruto: 0, dias_ok: 0, dias_total: 0 };
             for (const dd of dias) {
               if (dd < p.de || dd > p.ate) continue;
               m.dias_total++;
@@ -2393,9 +2413,10 @@ Responda APENAS com JSON array:
               const x = pi[p.itemId];
               if (x && x.sem_liquido) continue;         // venda sem líquido nesse dia: não dá pra confiar
               m.dias_ok++;
-              if (x) { m.u += x.u || 0; m.liquido += x.liquido || 0; }
+              if (x) { m.u += x.u || 0; m.liquido += x.liquido || 0; m.bruto += x.bruto || 0; }
             }
             m.liquido = Math.round(m.liquido * 100) / 100;
+            m.bruto = Math.round(m.bruto * 100) / 100;
             const alvo = resultado[p.itemId];
             alvo.margem = alvo.margem || {};
             alvo.margem[p.chave] = m;
