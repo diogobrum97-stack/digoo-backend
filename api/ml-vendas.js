@@ -2210,85 +2210,122 @@ Responda APENAS com JSON array:
 
   // ── Promoções: buscar vendas desde o início da promoção por item ──
   if (req.query.action === "buscar-vendas-promocao" && req.method === "POST") {
+    // Vendas da promoção atual x período anterior (promo anterior ou preço cheio).
+    // O período anterior é reconstruído pelos pedidos: a sequência de vendas logo antes do início
+    // da promo atual com o mesmo preço unitário (tolerância de 1%) = o preço que valia antes.
     try {
       const { itens, token: tokenV } = req.body || {};
       if (!tokenV || !Array.isArray(itens) || !itens.length) return res.status(400).json({ ok: false, error: "token e itens obrigatórios" });
+      const H = { Authorization: `Bearer ${tokenV}` };
+      const DIA = 24 * 60 * 60 * 1000;
+      const agora = Date.now();
+      const LOOKBACK_DIAS = 60; // quanto voltar antes do início pra achar o período anterior
 
-      const meRes = await fetch("https://api.mercadolibre.com/users/me", { headers: { Authorization: `Bearer ${tokenV}` } });
+      const meRes = await fetch("https://api.mercadolibre.com/users/me", { headers: H });
       const me = await meRes.json();
       const uid = me.id;
+      if (!uid) return res.status(401).json({ ok: false, error: "token inválido" });
 
-      // Data mais antiga — inclui período antes das promoções para comparação
-      const datas = itens.map(i => i.start_date).filter(Boolean).sort();
-      const startMaisAntigo = datas[0] ? datas[0].slice(0, 10) : new Date(Date.now() - 90*24*60*60*1000).toISOString().slice(0, 10);
-      // Buscar desde o dobro do período mais antigo (para ter dados antes da promoção)
-      const diasAtras = Math.ceil((new Date() - new Date(startMaisAntigo)) / (1000*60*60*24));
-      const dataFrom = new Date(Date.now() - diasAtras * 2 * 24*60*60*1000).toISOString().slice(0, 10);
+      const inicioTs = (i) => { const t = i.start_date ? new Date(i.start_date).getTime() : NaN; return isNaN(t) ? null : t; };
+      const inicios = itens.map(inicioTs).filter(t => t !== null);
+      const maisAntigo = inicios.length ? Math.min(...inicios) : agora - 30 * DIA;
+      const dataFrom = new Date(maisAntigo - LOOKBACK_DIAS * DIA).toISOString();
 
-      // Buscar todos os pedidos desde a promoção mais antiga
-      const pedidos = [];
-      for (let offset = 0; offset < 1000; offset += 50) {
-        try {
-          const r = await fetch(
-            `https://api.mercadolibre.com/orders/search?seller=${uid}&order.status=paid&order.date_created.from=${dataFrom}T00:00:00.000-00:00&limit=50&offset=${offset}`,
-            { headers: { Authorization: `Bearer ${tokenV}` } }
-          );
-          const d = await r.json();
-          const batch = d.results || [];
-          pedidos.push(...batch);
-          if (batch.length < 50) break;
-        } catch(e) { break; }
+      // Pedidos pagos da janela inteira, em lotes paralelos de páginas (até 4000 pedidos)
+      const urlPag = (off) => `https://api.mercadolibre.com/orders/search?seller=${uid}&order.status=paid&order.date_created.from=${encodeURIComponent(dataFrom)}&sort=date_desc&limit=50&offset=${off}`;
+      const pedidosMap = new Map();
+      const addPag = (d) => (d?.results || []).forEach(o => { if (o?.id) pedidosMap.set(o.id, o); });
+      const primeira = await fetch(urlPag(0), { headers: H }).then(r => r.json()).catch(() => null);
+      addPag(primeira);
+      const total = Math.min(primeira?.paging?.total || 0, 4000);
+      const offsets = [];
+      for (let off = 50; off < total; off += 50) offsets.push(off);
+      for (let i = 0; i < offsets.length; i += 10) {
+        const lote = await Promise.all(offsets.slice(i, i + 10).map(off =>
+          fetch(urlPag(off), { headers: H }).then(r => r.json()).catch(() => null)));
+        lote.forEach(addPag);
+      }
+      const truncado = (primeira?.paging?.total || 0) > 4000;
+
+      // Indexa as vendas por anúncio: [{ ts, qty, preco }]
+      const vendasPorItem = {};
+      for (const o of pedidosMap.values()) {
+        const ts = new Date(o.date_created).getTime();
+        if (isNaN(ts)) continue;
+        (o.order_items || []).forEach(oi => {
+          const id = oi.item?.id; if (!id) return;
+          (vendasPorItem[id] = vendasPorItem[id] || []).push({ ts, qty: oi.quantity || 1, preco: Number(oi.unit_price) || 0 });
+        });
       }
 
+      const r1 = (n) => Math.round(n * 10) / 10;
+      const mesmoPreco = (a, b) => a > 0 && b > 0 && Math.abs(a - b) / b <= 0.01;
       const fbUrl = process.env.FIREBASE_URL;
       const resultado = {};
 
       for (const item of itens) {
         const itemId = item.item_id;
-        const startDate = item.start_date ? item.start_date.slice(0, 10) : dataFrom;
-        const hoje = new Date().toISOString().slice(0, 10);
-        const diasPromo = Math.max(1, Math.ceil((new Date(hoje) - new Date(startDate)) / (1000*60*60*24)));
+        const ini = inicioTs(item);
+        const vendas = (vendasPorItem[itemId] || []).sort((a, b) => b.ts - a.ts); // mais recente primeiro
+        const precoOriginal = Number(item.preco_original) || 0;
 
-        // Período antes da promoção (mesmo número de dias)
-        const dataAntes = new Date(new Date(startDate).getTime() - diasPromo*24*60*60*1000).toISOString().slice(0, 10);
+        if (ini === null) {
+          resultado[itemId] = { sem_inicio: true, atualizado: new Date().toISOString() };
+          continue;
+        }
 
-        let vendas_durante = 0, vendas_antes = 0, receita = 0;
+        // Promo atual
+        const durante = vendas.filter(v => v.ts >= ini);
+        const qtdDurante = durante.reduce((s, v) => s + v.qty, 0);
+        const receita = durante.reduce((s, v) => s + v.qty * v.preco, 0);
+        const diasAtivoDec = Math.max(0, (agora - ini) / DIA);
+        const diasAtivo = Math.max(1, diasAtivoDec);
+        const mediaDia = r1(qtdDurante / diasAtivo);
 
-        pedidos.forEach(order => {
-          const data = (order.date_created || "").slice(0, 10);
-          (order.order_items || []).forEach(oi => {
-            if (oi.item?.id !== itemId) return;
-            const qty = oi.quantity || 1;
-            if (data >= startDate) {
-              vendas_durante += qty;
-              receita += (oi.unit_price || 0) * qty;
-            } else if (data >= dataAntes) {
-              vendas_antes += qty;
-            }
-          });
-        });
+        // Período anterior: vendas antes do início com o mesmo preço da última venda antes do início
+        const antes = vendas.filter(v => v.ts < ini && v.ts >= ini - LOOKBACK_DIAS * DIA);
+        let anterior = null;
+        if (antes.length) {
+          const precoRef = antes[0].preco;
+          const seq = [];
+          for (const v of antes) { if (mesmoPreco(v.preco, precoRef)) seq.push(v); else break; }
+          const deTs = seq[seq.length - 1].ts;
+          const qtdAnt = seq.reduce((s, v) => s + v.qty, 0);
+          const diasAnt = Math.max(1, (ini - deTs) / DIA);
+          anterior = {
+            vendas: qtdAnt,
+            media_dia: r1(qtdAnt / diasAnt),
+            dias: Math.round(diasAnt),
+            de: new Date(deTs).toISOString(),
+            ate: new Date(ini - 1).toISOString(),
+            preco: Math.round(precoRef * 100) / 100,
+            // Se o preço anterior era menor que o cheio, era outra promoção
+            era_promo: precoOriginal > 0 ? precoRef < precoOriginal * 0.99 : null,
+            // Todas as vendas da janela tinham o mesmo preço: o período pode ter começado antes de 60 dias
+            limite_janela: seq.length === antes.length,
+            _taxa: qtdAnt / diasAnt,
+          };
+        }
 
-        // Tendência: durante promoção vs antes da promoção
-        const tendencia = vendas_antes > 0
-          ? Math.round(((vendas_durante - vendas_antes) / vendas_antes) * 100)
-          : vendas_durante > 0 ? 100 : 0;
-
-        const media_dia = vendas_durante > 0 ? Math.round((vendas_durante / diasPromo) * 10) / 10 : 0;
+        const tendencia = anterior && anterior._taxa > 0
+          ? Math.round(((qtdDurante / diasAtivo) / anterior._taxa - 1) * 100)
+          : null;
+        if (anterior) delete anterior._taxa;
 
         const dados = {
-          vendas_na_promo: vendas_durante,
-          vendas_antes_promo: vendas_antes,
+          vendas_na_promo: qtdDurante,
           receita_na_promo: Math.round(receita),
-          media_dia,
+          media_dia: mediaDia,
+          dias_ativo: r1(diasAtivoDec),
+          aguardando: diasAtivoDec < 3,
+          start_date: new Date(ini).toISOString(),
+          anterior,
           tendencia,
-          dias_ativo: diasPromo,
-          start_date: startDate,
-          atualizado: hoje,
+          truncado,
+          atualizado: new Date().toISOString(),
         };
-
         resultado[itemId] = dados;
 
-        // Salvar no Firebase
         if (fbUrl) {
           try {
             await fetch(`${fbUrl}/promocoes_vendas/${itemId}.json`, {
