@@ -2282,28 +2282,48 @@ Responda APENAS com JSON array:
         const diasAtivo = Math.max(1, diasAtivoDec);
         const mediaDia = r1(qtdDurante / diasAtivo);
 
-        // Período anterior: vendas antes do início com o mesmo preço da última venda antes do início
+        // Período anterior: agrupa as vendas antes do início em sequências de mesmo preço (mais recente
+        // primeiro). Sequências com menos de 3 dias (ex.: Black Friday, oferta relâmpago) são puladas e
+        // devolvidas em "ignorados"; vale a primeira que durou 3 dias ou mais.
+        const MIN_DIAS_ANT = 3;
         const antes = vendas.filter(v => v.ts < ini && v.ts >= ini - LOOKBACK_DIAS * DIA);
+        const seqs = [];
+        for (const v of antes) {
+          const ult = seqs[seqs.length - 1];
+          if (ult && mesmoPreco(v.preco, ult.preco)) ult.vendas.push(v);
+          else seqs.push({ preco: v.preco, vendas: [v] });
+        }
+        let fimTs = ini; // cada sequência vai da sua venda mais antiga até o começo da sequência seguinte
+        seqs.forEach(sq => {
+          sq.de = sq.vendas[sq.vendas.length - 1].ts;
+          sq.ate = fimTs;
+          sq.dias = (sq.ate - sq.de) / DIA;
+          sq.qtd = sq.vendas.reduce((s, v) => s + v.qty, 0);
+          fimTs = sq.de;
+        });
+        let idxEsc = seqs.findIndex(sq => sq.dias >= MIN_DIAS_ANT);
+        if (idxEsc < 0 && seqs.length) idxEsc = 0; // nenhuma longa: usa a mais recente mesmo
         let anterior = null;
-        if (antes.length) {
-          const precoRef = antes[0].preco;
-          const seq = [];
-          for (const v of antes) { if (mesmoPreco(v.preco, precoRef)) seq.push(v); else break; }
-          const deTs = seq[seq.length - 1].ts;
-          const qtdAnt = seq.reduce((s, v) => s + v.qty, 0);
-          const diasAnt = Math.max(1, (ini - deTs) / DIA);
+        if (idxEsc >= 0) {
+          const sq = seqs[idxEsc];
+          const diasAnt = Math.max(1, sq.dias);
           anterior = {
-            vendas: qtdAnt,
-            media_dia: r1(qtdAnt / diasAnt),
+            vendas: sq.qtd,
+            media_dia: r1(sq.qtd / diasAnt),
             dias: Math.round(diasAnt),
-            de: new Date(deTs).toISOString(),
-            ate: new Date(ini - 1).toISOString(),
-            preco: Math.round(precoRef * 100) / 100,
+            de: new Date(sq.de).toISOString(),
+            ate: new Date(sq.ate - 1).toISOString(),
+            preco: Math.round(sq.preco * 100) / 100,
             // Se o preço anterior era menor que o cheio, era outra promoção
-            era_promo: precoOriginal > 0 ? precoRef < precoOriginal * 0.99 : null,
-            // Todas as vendas da janela tinham o mesmo preço: o período pode ter começado antes de 60 dias
-            limite_janela: seq.length === antes.length,
-            _taxa: qtdAnt / diasAnt,
+            era_promo: precoOriginal > 0 ? sq.preco < precoOriginal * 0.99 : null,
+            curto: sq.dias < MIN_DIAS_ANT,
+            // É a última sequência da janela: o período pode ter começado antes de 60 dias
+            limite_janela: idxEsc === seqs.length - 1,
+            ignorados: seqs.slice(0, idxEsc).map(x => ({
+              preco: Math.round(x.preco * 100) / 100, vendas: x.qtd, dias: r1(x.dias),
+              de: new Date(x.de).toISOString(), ate: new Date(x.ate - 1).toISOString(),
+            })),
+            _taxa: sq.qtd / diasAnt,
           };
         }
 
