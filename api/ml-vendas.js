@@ -1414,7 +1414,7 @@ Responda APENAS com JSON array:
       const buscarLote = async lote => {
         for (let t = 0; t < 4; t++) {
           try {
-            const r = await fetch(`https://api.mercadolibre.com/items?ids=${lote.join(",")}&attributes=id,title,price,original_price,seller_custom_field,attributes,thumbnail,permalink,catalog_listing`, { headers: HP });
+            const r = await fetch(`https://api.mercadolibre.com/items?ids=${lote.join(",")}&attributes=id,title,price,original_price,seller_custom_field,attributes,thumbnail,permalink,catalog_listing,available_quantity`, { headers: HP });
             if (r.status === 429 || r.status >= 500) { await esperar(700 * (t + 1)); continue; }
             const d = await r.json();
             (Array.isArray(d) ? d : []).forEach(entry => {
@@ -1431,7 +1431,7 @@ Responda APENAS com JSON array:
       if (faltam.length) await emParalelo(faltam, 3, async id => {
         for (let t = 0; t < 3; t++) {
           try {
-            const r = await fetch(`https://api.mercadolibre.com/items/${id}?attributes=id,title,price,original_price,seller_custom_field,attributes,thumbnail,permalink,catalog_listing`, { headers: HP });
+            const r = await fetch(`https://api.mercadolibre.com/items/${id}?attributes=id,title,price,original_price,seller_custom_field,attributes,thumbnail,permalink,catalog_listing,available_quantity`, { headers: HP });
             if (r.status === 429) { await esperar(800 * (t + 1)); continue; }
             if (r.ok) { const it = await r.json(); if (it?.id) itemsData[it.id] = it; }
             return;
@@ -1465,6 +1465,7 @@ Responda APENAS com JSON array:
           nome_promo: p.nome_promo,
           promotion_id: p.promotion_id,
           offer_id: p.offer_id,
+          estoque: typeof item.available_quantity === "number" ? item.available_quantity : null,
           is_catalogo: item.catalog_listing === true,
         };
       });
