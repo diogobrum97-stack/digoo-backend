@@ -4439,8 +4439,10 @@ Respostas de treinamento anteriores: ${JSON.stringify(treinamento)}`;
     if (req.query.from) {
       const fromD = new Date(req.query.from);
       const toD = req.query.to ? new Date(req.query.to) : new Date();
-      dateFromStr = fromD.toISOString().split(".")[0] + ".000-03:00";
-      dateToStr = toD.toISOString().split(".")[0] + ".000-03:00";
+      // já veio com o fuso de Brasília: usa como está (antes convertia para UTC e deslocava 3h)
+      const comFuso = v => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?-03:00$/.test(String(v || ""));
+      dateFromStr = comFuso(req.query.from) ? String(req.query.from).replace(/(:\d{2})(-03:00)$/, "$1.000$2").replace(/\.\d+\.000/, ".000") : fromD.toISOString().split(".")[0] + ".000-03:00";
+      dateToStr = req.query.to && comFuso(req.query.to) ? String(req.query.to).replace(/(:\d{2})(-03:00)$/, "$1.000$2").replace(/\.\d+\.000/, ".000") : toD.toISOString().split(".")[0] + ".000-03:00";
       days = Math.max(1, Math.ceil((toD - fromD) / 86400000));
     } else if (req.query.today === "1") {
       // Só o dia atual em BRT (UTC-3) — 00:00 até agora
@@ -4461,78 +4463,108 @@ Respostas de treinamento anteriores: ${JSON.stringify(treinamento)}`;
       dateToStr = dateTo.toISOString().split("T")[0] + "T23:59:59.000-03:00";
     }
 
-    // Pega total de pedidos para saber quantas páginas
-    const countRes = await fetch(
-      `https://api.mercadolibre.com/orders/search?seller=${userId}&order.date_created.from=${encodeURIComponent(dateFromStr)}&order.date_created.to=${encodeURIComponent(dateToStr)}&limit=1`,
-      { headers }
-    );
-    const countData = await countRes.json();
-    const totalOrders = countData.paging?.total || 0;
+    // Busca TODOS os pedidos do período, dia a dia (antes parava em 2.000 pedidos e os dias mais antigos
+    // ficavam faltando). Dias fechados (até anteontem) ficam guardados em /ml_dia_agg/{user}/{data}.
+    const inicioReq = Date.now();
+    const brt = ms => new Date(ms - 3 * 3600e3).toISOString().slice(0, 10);
+    const hojeBRT = brt(Date.now());
+    const fromMs = new Date(dateFromStr).getTime(), toMs = new Date(dateToStr).getTime();
+    const diaInteiro = !req.query.from || (/T00:00:00/.test(dateFromStr) && /T23:59:59/.test(dateToStr));
+    const pedirPagina = async (de, ate, offset) => {
+      for (let t = 0; t < 4; t++) {
+        try {
+          const r = await fetch(`https://api.mercadolibre.com/orders/search?seller=${userId}&order.date_created.from=${encodeURIComponent(de)}&order.date_created.to=${encodeURIComponent(ate)}&limit=50&offset=${offset}&sort=date_asc`, { headers });
+          if (r.status === 429 || r.status >= 500) { await esperar(600 * (t + 1)); continue; }
+          return await r.json();
+        } catch (e) { await esperar(400); }
+      }
+      return null;
+    };
+    // todos os pedidos de uma janela (máx. 10.000 por janela — um dia nunca chega perto)
+    const pedidosDaJanela = async (de, ate) => {
+      const p0 = await pedirPagina(de, ate, 0);
+      if (!p0) return null;
+      const total = Math.min(p0.paging?.total || 0, 10000);
+      const offs = []; for (let o = 50; o < total; o += 50) offs.push(o);
+      const out = [...(p0.results || [])]; let falhou = false;
+      await emParalelo(offs, 5, async o => { const d = await pedirPagina(de, ate, o); if (!d) falhou = true; else out.push(...(d.results || [])); });
+      return falhou ? null : out;
+    };
+    const agregar = pedidos => {
+      const a = { revenue: 0, orders: 0, units: 0, products: {} };
+      for (const order of pedidos) {
+        if (order.status === "cancelled") continue;
+        a.orders++; a.revenue += order.total_amount || 0;
+        for (const item of order.order_items || []) {
+          const key = String(item.item?.id || item.item?.title || "unknown").replace(/[.#$/\[\]]/g, "_");
+          const pr = a.products[key] = a.products[key] || { id: item.item?.id || null, title: item.item?.title || "—", sku: item.item?.seller_sku || "—", qty: 0, revenue: 0, unitPrice: item.unit_price || 0 };
+          const qty = item.quantity || 0;
+          pr.qty += qty; pr.revenue += (item.unit_price || 0) * qty; a.units += qty;
+        }
+      }
+      a.revenue = Math.round(a.revenue * 100) / 100;
+      return a;
+    };
 
-    // Busca primeiros 1000 pedidos em paralelo (lotes de 50, max 20 requisições)
-    const maxPages = Math.min(Math.ceil(totalOrders / 50), 40); // até 2000 pedidos
-    const pageRequests = [];
-    for (let i = 0; i < maxPages; i++) {
-      pageRequests.push(
-        fetch(
-          `https://api.mercadolibre.com/orders/search?seller=${userId}&order.date_created.from=${encodeURIComponent(dateFromStr)}&order.date_created.to=${encodeURIComponent(dateToStr)}&limit=50&offset=${i * 50}&sort=date_desc`,
-          { headers }
-        ).then(r => r.json()).then(d => d.results || []).catch(() => [])
-      );
-    }
-
-    const pages = await Promise.all(pageRequests);
-    let allOrders = pages.flat().filter(o => o.status !== "cancelled");
-
-    // Processa pedidos
     const productMap = {};
     const dailyMap = {};
-    let totalRevenue = 0;
-    let totalUnits = 0;
+    let totalRevenue = 0, totalUnits = 0, totalPedidos = 0, totalOrders = 0, parcial = false;
     let skuQty = 0, skuRevenue = 0, skuTitle = null;
     const skuVendasDetalhe = [];
-
-    allOrders.forEach(order => {
-      const date = order.date_created?.slice(0, 10);
-      const amount = order.total_amount || 0;
-      if (date) dailyMap[date] = (dailyMap[date] || 0) + amount;
-      totalRevenue += amount;
-
-      (order.order_items || []).forEach(item => {
-        const key = item.item?.id || item.item?.title || "unknown";
-        if (!productMap[key]) {
-          productMap[key] = {
-            id: item.item?.id,
-            title: item.item?.title || "—",
-            sku: item.item?.seller_sku || "—",
-            qty: 0,
-            revenue: 0,
-            unitPrice: item.unit_price || 0,
-          };
-        }
-        const qty = item.quantity || 0;
-        productMap[key].qty += qty;
-        productMap[key].revenue += (item.unit_price || 0) * qty;
-        totalUnits += qty;
-
-        if (skuFiltro) {
+    const somarAgg = (data, a) => {
+      dailyMap[data] = (dailyMap[data] || 0) + a.revenue;
+      totalRevenue += a.revenue; totalUnits += a.units; totalPedidos += a.orders;
+      for (const [k, pr] of Object.entries(a.products || {})) {
+        const m = productMap[k] = productMap[k] || { ...pr, qty: 0, revenue: 0 };
+        m.qty += pr.qty; m.revenue += pr.revenue;
+      }
+    };
+    const somarSku = pedidos => {
+      for (const order of pedidos) {
+        if (order.status === "cancelled") continue;
+        for (const item of order.order_items || []) {
           const itemSku = String(item.item?.seller_sku || "").trim().toLowerCase();
           const itemId = String(item.item?.id || "").trim().toLowerCase();
-          if (itemSku === skuFiltro || itemId === skuFiltro) {
-            skuQty += qty;
-            skuRevenue += (item.unit_price || 0) * qty;
-            skuTitle = item.item?.title || skuTitle;
-            skuVendasDetalhe.push({
-              date: order.date_created,
-              qty,
-              unitPrice: item.unit_price || 0,
-              total: (item.unit_price || 0) * qty,
-              orderId: order.id,
-            });
-          }
+          if (itemSku !== skuFiltro && itemId !== skuFiltro) continue;
+          const qty = item.quantity || 0;
+          skuQty += qty; skuRevenue += (item.unit_price || 0) * qty; skuTitle = item.item?.title || skuTitle;
+          skuVendasDetalhe.push({ date: order.date_created, qty, unitPrice: item.unit_price || 0, total: (item.unit_price || 0) * qty, orderId: order.id });
         }
+      }
+    };
+
+    if (diaInteiro) {
+      const dias = [];
+      for (let d = brt(fromMs + 3 * 3600e3); d <= brt(toMs) && dias.length < 400; ) {
+        dias.push(d); const x = new Date(d + "T12:00:00Z"); x.setUTCDate(x.getUTCDate() + 1); d = x.toISOString().slice(0, 10);
+      }
+      const ontem = brt(Date.now() - 864e5);
+      const fechado = d => d < ontem;              // até anteontem não muda mais (fora cancelamentos raros)
+      const cacheRef = getDb().ref(`/ml_dia_agg/${userId}`);
+      const cache = {};
+      if (!skuFiltro) await Promise.all(dias.filter(fechado).map(async d => { const v = (await cacheRef.child(d).once("value")).val(); if (v) cache[d] = v; }));
+      await emParalelo(dias, 3, async d => {
+        if (!skuFiltro && cache[d]) { somarAgg(d, cache[d]); return; }
+        if (Date.now() - inicioReq > 48e3) { parcial = true; return; }
+        const de = d === dias[0] && !diaInteiro ? dateFromStr : `${d}T00:00:00.000-03:00`;
+        const ate = d === hojeBRT ? dateToStr : `${d}T23:59:59.000-03:00`;
+        const peds = await pedidosDaJanela(de, ate);
+        if (!peds) { parcial = true; return; }
+        const a = agregar(peds);
+        somarAgg(d, a);
+        if (skuFiltro) somarSku(peds);
+        else if (fechado(d)) cacheRef.child(d).set({ ...a, em: Date.now() }).catch(() => {});
       });
-    });
+      totalOrders = totalPedidos;
+    } else {
+      // período com horário exato (acompanhamento de preço): janela única, todas as páginas
+      const peds = await pedidosDaJanela(dateFromStr, dateToStr) || [];
+      const a = agregar(peds);
+      for (const order of peds) if (order.status !== "cancelled") { const dt = order.date_created?.slice(0, 10); if (dt) dailyMap[dt] = (dailyMap[dt] || 0) + (order.total_amount || 0); }
+      totalRevenue = a.revenue; totalUnits = a.units; totalPedidos = a.orders; totalOrders = peds.length;
+      for (const [k, pr] of Object.entries(a.products)) productMap[k] = pr;
+      if (skuFiltro) somarSku(peds);
+    }
 
     const products = Object.values(productMap).sort((a, b) => b.qty - a.qty);
     const topSellers = products.slice(0, 10);
@@ -4565,8 +4597,7 @@ Respostas de treinamento anteriores: ${JSON.stringify(treinamento)}`;
     const dailyEvolution = [];
     if (!req.query.from) {
       for (let i = days - 1; i >= 0; i--) {
-        const d = new Date();
-        d.setDate(d.getDate() - i);
+        const d = new Date(Date.now() - 3 * 3600e3 - i * 864e5);   // data em BRT (antes usava UTC)
         const dateStr = d.toISOString().slice(0, 10);
         dailyEvolution.push({
           date: dateStr,
@@ -4581,11 +4612,12 @@ Respostas de treinamento anteriores: ${JSON.stringify(treinamento)}`;
       period: { days, from: dateFromStr, to: dateToStr },
       summary: {
         totalRevenue: Math.round(totalRevenue * 100) / 100,
-        totalOrders: allOrders.length,
+        totalOrders: totalPedidos,
         totalOrdersML: totalOrders,
         totalUnits,
-        avgTicket: allOrders.length > 0 ? Math.round((totalRevenue / allOrders.length) * 100) / 100 : 0,
-        note: totalOrders > (maxPages * 50) ? `Mostrando ${maxPages * 50} de ${totalOrders} pedidos` : null,
+        avgTicket: totalPedidos > 0 ? Math.round((totalRevenue / totalPedidos) * 100) / 100 : 0,
+        note: parcial ? "Parte dos dias ainda está carregando — atualize em instantes" : null,
+        parcial,
       },
       skuMatch: skuFiltro ? { sku: skuFiltro, title: skuTitle, qty: skuQty, revenue: Math.round(skuRevenue * 100) / 100 } : null,
       skuVendasDetalhe: skuFiltro ? skuVendasDetalhe.sort((a, b) => new Date(b.date) - new Date(a.date)).slice(0, 100) : undefined,
