@@ -2287,7 +2287,8 @@ Responda APENAS com JSON array:
         if (isNaN(ts)) continue;
         (o.order_items || []).forEach(oi => {
           const id = oi.item?.id; if (!id) return;
-          (vendasPorItem[id] = vendasPorItem[id] || []).push({ ts, qty: oi.quantity || 1, preco: Number(oi.unit_price) || 0 });
+          (vendasPorItem[id] = vendasPorItem[id] || []).push({ ts, qty: oi.quantity || 1, preco: Number(oi.unit_price) || 0,
+            ship: o.shipping?.id || null, sozinho: (o.order_items || []).length === 1 && !o.pack_id });
         });
       }
 
@@ -2412,6 +2413,35 @@ Responda APENAS com JSON array:
           } catch(e) {}
         }
       }
+
+      // Frete por faixa de preço. Abaixo de R$ 79 (Full/Coleta/Agência) o ML cobra o envio por peso e faixa
+      // de preço (R$ 0–18,99, 19–48,99, 49–78,99); acima, por faixas maiores. Mede o custo real do vendedor
+      // em até 4 vendas recentes de 1 unidade (sem pacote) por faixa e guarda 7 dias em /frete_faixas/{item}.
+      const FAIXAS = [0, 19, 49, 79, 100, 120, 150, 200];
+      const faixaDe = (preco) => FAIXAS.reduce((f, x) => preco >= x ? x : f, 0);
+      await Promise.all(Object.keys(resultado).map(async (itemId) => {
+        let cache = {};
+        if (fbUrl) { try { cache = (await fetch(`${fbUrl}/frete_faixas/${itemId}.json`).then(r => r.json())) || {}; } catch (e) {} }
+        const porFaixa = {};
+        for (const v of (vendasPorItem[itemId] || [])) {   // já em ordem do mais recente
+          if (!v.ship || !v.sozinho || v.qty !== 1) continue;
+          const f = faixaDe(v.preco);
+          (porFaixa[f] = porFaixa[f] || []).length < 4 && porFaixa[f].push(v.ship);
+        }
+        const fretes = {};
+        for (const [f, ships] of Object.entries(porFaixa)) {
+          const c = cache[f];
+          if (c && c.n >= 2 && Date.now() - (c.ts || 0) < 7 * DIA) { fretes[f] = c; continue; }
+          const custos = (await Promise.all(ships.map(sid => fetch(`https://api.mercadolibre.com/shipments/${sid}/costs`, { headers: H })
+            .then(r => r.ok ? r.json() : null).catch(() => null))))
+            .filter(Boolean).map(b => (b.senders || []).reduce((s, x) => s + (Number(x.cost) || 0), 0));
+          if (!custos.length) continue;
+          fretes[f] = { media: Math.round(custos.reduce((a, b) => a + b, 0) / custos.length * 100) / 100, n: custos.length, ts: Date.now() };
+          if (fbUrl) { try { await fetch(`${fbUrl}/frete_faixas/${itemId}/${f}.json`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(fretes[f]) }); } catch (e) {} }
+        }
+        for (const [f, c] of Object.entries(cache)) if (!fretes[f] && c?.media != null) fretes[f] = c;   // faixas antigas que não venderam agora
+        resultado[itemId].fretes = Object.fromEntries(Object.entries(fretes).map(([f, c]) => [f, { media: c.media, n: c.n }]));
+      }));
 
       // Líquido (já sem tarifa e frete do ML) por período, a partir do resumo diário /vendas_dia/{conta}/{data}.
       // O custo do Bling é aplicado no OPS. Dias sem resumo (ou com venda sem líquido) ficam de fora e são contados.
