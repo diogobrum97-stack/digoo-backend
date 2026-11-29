@@ -1545,6 +1545,49 @@ Responda APENAS com JSON array:
     }
   }
 
+  // ── Custos por anúncio pra margem das ofertas (aba Ofertas do ML) ──
+  // Lê as vendas já resumidas dos últimos 14 dias (/vendas_dia/{conta}/{data}/vendas) e devolve, por anúncio:
+  // tarifa_pct = a maior % de tarifa vista (a normal; campanhas "com redução" só baixam) e o frete médio por
+  // faixa de preço (R$ 0–18,99, 19–48,99, 49–78,99, 79...), só de pedidos com 1 unidade. Guarda 12 h.
+  if (req.query.action === "custos-ofertas") {
+    try {
+      const conta = req.query.conta === "matriz" ? "matriz" : "filial";
+      const db = getDb(), alvo = db.ref(`/ofertas_ml_custos/${conta}`);
+      const salvo = (await alvo.once("value")).val();
+      if (salvo && req.query.refresh !== "1" && Date.now() - (salvo.ts || 0) < 12 * 60 * 60 * 1000) return res.json({ ok: true, ...salvo });
+      const DIA = 864e5, diaSP = (ts) => new Date(ts - 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+      const dias = Array.from({ length: 14 }, (_, i) => diaSP(Date.now() - i * DIA));
+      const FAIXAS = [0, 19, 49, 79, 100, 120, 150, 200];
+      const faixaDe = (preco) => FAIXAS.reduce((f, x) => preco >= x ? x : f, 0);
+      const acc = {};   // item_id → { tarifas: [], fretes: { faixa: [] } }
+      await emParalelo(dias, 4, async (d) => {
+        const vendas = (await db.ref(`/vendas_dia/${conta}/${d}/vendas`).once("value")).val();
+        for (const v of Object.values(vendas || {})) {
+          const its = v?.itens || [];
+          if (its.length !== 1 || !(v.bruto > 0)) continue;
+          const i = its[0], id = i.item_id;
+          if (!id) continue;
+          const a = acc[id] = acc[id] || { tarifas: [], fretes: {} };
+          if (v.tarifa != null) a.tarifas.push(v.tarifa / v.bruto);
+          if (v.frete != null && (i.qtd || 1) === 1) (a.fretes[faixaDe(i.preco_unit || v.bruto)] = a.fretes[faixaDe(i.preco_unit || v.bruto)] || []).push(v.frete);
+        }
+      });
+      const itens = {};
+      for (const [id, a] of Object.entries(acc)) {
+        const t = a.tarifas.filter(x => x > 0 && x < 0.3);
+        itens[id] = {
+          tarifa_pct: t.length ? Math.round(Math.max(...t) * 10000) / 10000 : null,
+          fretes: Object.fromEntries(Object.entries(a.fretes).map(([f, xs]) => [f, { media: Math.round(xs.reduce((s, x) => s + x, 0) / xs.length * 100) / 100, n: xs.length }])),
+        };
+      }
+      const out = { ts: Date.now(), itens };
+      await alvo.set(out);
+      return res.json({ ok: true, ...out });
+    } catch (e) {
+      return res.status(500).json({ ok: false, error: e.message });
+    }
+  }
+
   // ── Datas das campanhas do ML (início, fim e prazo pra aderir) ──
   // A lista de ofertas por anúncio quase nunca traz as datas; o cadastro da campanha traz.
   // Guarda em /ofertas_ml_campanhas/{promotion_id} (separado do cache que a VPS reescreve) e
