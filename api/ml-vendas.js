@@ -1466,6 +1466,7 @@ Responda APENAS com JSON array:
           promotion_id: p.promotion_id,
           offer_id: p.offer_id,
           estoque: typeof item.available_quantity === "number" ? item.available_quantity : null,
+          preco_ml: typeof item.price === "number" ? item.price : null,   // o que o comprador vê agora (vale a promo ativa, não a programada)
           is_catalogo: item.catalog_listing === true,
         };
       });
