@@ -1545,6 +1545,37 @@ Responda APENAS com JSON array:
     }
   }
 
+  // ── Datas das campanhas do ML (início, fim e prazo pra aderir) ──
+  // A lista de ofertas por anúncio quase nunca traz as datas; o cadastro da campanha traz.
+  // Guarda em /ofertas_ml_campanhas/{promotion_id} (separado do cache que a VPS reescreve) e
+  // só rebusca depois de 6 h. POST { conta, campanhas: [{ id, tipo }] } — até 60 por chamada.
+  if (req.query.action === "datas-campanhas" && req.method === "POST") {
+    try {
+      const conta = req.body?.conta === "matriz" ? "matriz" : "filial";
+      const lista = (Array.isArray(req.body?.campanhas) ? req.body.campanhas : [])
+        .filter(c => c && /^[\w-]+$/.test(String(c.id || "")) && /^[A-Z_]+$/.test(String(c.tipo || ""))).slice(0, 60);
+      if (!lista.length) return res.json({ ok: true, datas: {} });
+      const db = getDb(), raiz = db.ref("/ofertas_ml_campanhas");
+      const token = await tokenMLDaConta(conta);
+      const datas = {};
+      await emParalelo(lista, 4, async ({ id, tipo }) => {
+        const atual = (await raiz.child(id).once("value")).val();
+        if (atual && Date.now() - (atual.ts || 0) < 6 * 60 * 60 * 1000) { datas[id] = atual; return; }
+        try {
+          const r = await mlFetch(`https://api.mercadolibre.com/seller-promotions/promotions/${id}?promotion_type=${encodeURIComponent(tipo)}&app_version=v2`, token);
+          if (!r.ok) return;
+          const d = await r.json();
+          const v = JSON.parse(JSON.stringify({ ts: Date.now(), inicio: d.start_date || null, fim: d.finish_date || d.end_date || null, prazo: d.deadline_date || null }));
+          await raiz.child(id).set(v);
+          datas[id] = v;
+        } catch (e) {}
+      });
+      return res.json({ ok: true, datas });
+    } catch (e) {
+      return res.status(500).json({ ok: false, error: e.message });
+    }
+  }
+
   // ── Renova o token do ML de uma conta (usado pelo sincronizador da VPS) ──
   // Não devolve o token: só renova e grava no Firebase. GET ?action=renovar-token-ml&conta=filial|matriz
   if (req.query.action === "renovar-token-ml" && req.method === "GET") {
