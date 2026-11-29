@@ -30,6 +30,10 @@
     {
       "path": "/api/ml-vendas?cron=prices",
       "schedule": "30 3 * * *"
+    },
+    {
+      "path": "/api/ml-vendas?cron=promo-registro",
+      "schedule": "50 2 * * *"
     }
   ]
 }

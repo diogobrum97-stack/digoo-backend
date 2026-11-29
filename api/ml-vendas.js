@@ -1545,6 +1545,76 @@ Responda APENAS com JSON array:
     }
   }
 
+  // ── Registro de promoções ──
+  // /promo_registro/{conta}/{item_id}/{AAAA-MM-DD} = { promo: { nome, tipo, promotion_id, preco, meli_pct, original } | null, preco_lista }
+  // Guarda o que estava VALENDO no anúncio naquele dia (a iniciada de menor preço, como na aba Ofertas). As vendas do dia
+  // vêm do resumo diário (/vendas_dia/.../por_item), lido na hora da análise. Gravado pela rotina diária (23h50) e a cada
+  // análise aberta no OPS (o dia de hoje).
+  const _regValendo = (it) => {
+    const lista = it ? (Array.isArray(it.ofertas) ? it.ofertas : Object.values(it.ofertas || {})) : [];
+    const ini = lista.filter(o => o && o.status === "started" && (o.preco || o.preco_sugerido) > 0);
+    const o = ini.length ? ini.reduce((a, b) => (b.preco || b.preco_sugerido) < (a.preco || a.preco_sugerido) ? b : a) : null;
+    return JSON.parse(JSON.stringify({
+      promo: o ? { nome: o.nome || null, tipo: o.tipo || null, promotion_id: o.promotion_id || null, preco: o.preco || o.preco_sugerido, meli_pct: o.meli_pct || 0, original: o.preco_original || it?.preco || null } : null,
+      preco_lista: it?.preco ?? null,
+    }));
+  };
+  const _regDiaSP = (ts) => new Date(ts - 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  async function registrarPromocoes(conta, soItem) {
+    const db = getDb(), data = _regDiaSP(Date.now() - 60 * 60 * 1000);   // 1 h de folga: o cron da Vercel às vezes atrasa
+    const base = soItem ? { [soItem]: (await db.ref(`/ofertas_ml_cache/${conta}/itens/${soItem}`).once("value")).val() }
+                        : ((await db.ref(`/ofertas_ml_cache/${conta}/itens`).once("value")).val() || {});
+    const upd = {};
+    for (const [id, it] of Object.entries(base)) if (/^MLB\d+$/.test(id) && it) upd[`${id}/${data}`] = _regValendo(it);
+    if (Object.keys(upd).length) await db.ref(`/promo_registro/${conta}`).update(upd);
+    return Object.keys(upd).length;
+  }
+  if (req.query.cron === "promo-registro") {
+    try {
+      const n = { filial: await registrarPromocoes("filial"), matriz: await registrarPromocoes("matriz") };
+      return res.json({ ok: true, registrados: n });
+    } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
+  }
+
+  // ── Histórico de promoções de um anúncio ──
+  // POST { conta, item_id, dias (até 120) } → períodos (mais recente primeiro): promoção que valia, dias, vendas, bruto e
+  // líquido. Dias sem registro (antes do registro existir) viram "reconstruído": agrupados pelo preço médio do dia.
+  if (req.query.action === "historico-promocoes" && req.method === "POST") {
+    try {
+      const conta = req.body?.conta === "matriz" ? "matriz" : "filial";
+      const itemId = String(req.body?.item_id || "");
+      if (!/^MLB\d+$/.test(itemId)) return res.status(400).json({ ok: false, error: "item_id inválido" });
+      const N = Math.min(120, Math.max(7, Number(req.body?.dias) || 90));
+      const db = getDb();
+      try { await registrarPromocoes(conta, itemId); } catch (e) {}
+      const reg = (await db.ref(`/promo_registro/${conta}/${itemId}`).once("value")).val() || {};
+      const DIA = 864e5, hoje = Date.now();
+      const datas = Array.from({ length: N }, (_, i) => _regDiaSP(hoje - (N - 1 - i) * DIA));
+      const dias = await Promise.all(datas.map(async d => {
+        let x = null;
+        try { x = (await db.ref(`/vendas_dia/${conta}/${d}/por_item/${itemId}`).once("value")).val(); } catch (e) {}
+        return { d, u: x?.u || 0, bruto: x?.bruto || 0, liquido: x?.liquido ?? null, sem_liquido: x?.sem_liquido || 0, reg: reg[d] || null };
+      }));
+      // chave do período: o que valia (registrado) ou a faixa de preço médio de 1% (reconstruído)
+      const chave = (x) => x.reg ? (x.reg.promo ? `P|${x.reg.promo.promotion_id || x.reg.promo.tipo}|${Math.round(x.reg.promo.preco * 100)}` : `S|${Math.round((x.reg.preco_lista || 0) * 100)}`)
+        : (x.u > 0 ? `?|${Math.round(Math.log(x.bruto / x.u) / Math.log(1.01))}` : null);
+      const periodos = [];
+      let atual = null;
+      for (const x of dias) {
+        const k = chave(x);
+        if (atual && (k === null || k === atual.k)) { atual.ate = x.d; atual.dias++; atual.vendas += x.u; atual.bruto += x.bruto; if (x.liquido != null && !x.sem_liquido) { atual.liquido += x.liquido; atual.u_liq += x.u; } continue; }
+        if (k === null) continue;   // dias sem venda e sem registro antes do primeiro período
+        atual = { k, de: x.d, ate: x.d, dias: 1, vendas: x.u, bruto: x.bruto, liquido: x.liquido != null && !x.sem_liquido ? x.liquido : 0, u_liq: x.liquido != null && !x.sem_liquido ? x.u : 0,
+          identificado: !!x.reg, promo: x.reg?.promo || null, preco_lista: x.reg?.preco_lista ?? null };
+        periodos.push(atual);
+      }
+      const r2 = (n) => Math.round(n * 100) / 100;
+      const out = periodos.reverse().map(({ k, ...p }) => ({ ...p, bruto: r2(p.bruto), liquido: r2(p.liquido),
+        preco: p.promo?.preco || (p.vendas > 0 ? r2(p.bruto / p.vendas) : p.preco_lista), compartilhada: (p.promo?.meli_pct || 0) > 0 }));
+      return res.json({ ok: true, item_id: itemId, periodos: out });
+    } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
+  }
+
   // ── Custos por anúncio pra margem das ofertas (aba Ofertas do ML) ──
   // Lê as vendas já resumidas dos últimos 14 dias (/vendas_dia/{conta}/{data}/vendas) e devolve, por anúncio:
   // tarifa_pct = a maior % de tarifa vista (a normal; campanhas "com redução" só baixam) e o frete médio por
@@ -2455,6 +2525,31 @@ Responda APENAS com JSON array:
             });
           } catch(e) {}
         }
+      }
+
+      // Marca cada faixa do histórico com o que o registro de promoções diz que valia nesses dias:
+      // `campanha` = a maioria dos dias registrados era campanha do ML (não um desconto seu), com o nome e se era compartilhada.
+      if (fbUrl && (contaV === "filial" || contaV === "matriz")) {
+        const diaSP = (ts) => new Date(ts - 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
+        await Promise.all(Object.keys(resultado).map(async (itemId) => {
+          const hist = resultado[itemId].historico;
+          if (!Array.isArray(hist) || !hist.length) return;
+          let reg = null;
+          try { reg = await fetch(`${fbUrl}/promo_registro/${contaV}/${itemId}.json`).then(r => r.json()); } catch (e) {}
+          if (!reg) return;
+          for (const h of hist) {
+            const d0 = diaSP(new Date(h.de).getTime()), d1 = diaSP(new Date(h.ate).getTime());
+            const regs = Object.entries(reg).filter(([d]) => d >= d0 && d <= d1).map(([, r]) => r);
+            if (!regs.length) continue;
+            const camp = regs.filter(r => r?.promo && r.promo.tipo && r.promo.tipo !== "PRICE_DISCOUNT");
+            h.registrado = true;
+            if (camp.length * 2 > regs.length) {
+              h.campanha = true;
+              h.promo_nome = camp.at(-1).promo.nome || camp.at(-1).promo.tipo;
+              h.compartilhada = (camp.at(-1).promo.meli_pct || 0) > 0;
+            }
+          }
+        }));
       }
 
       // Frete por faixa de preço. Abaixo de R$ 79 (Full/Coleta/Agência) o ML cobra o envio por peso e faixa
