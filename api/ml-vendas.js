@@ -2,6 +2,7 @@ import { fetch } from "../lib/fb-fetch.js";
 import { getDb } from "../lib/firebase-admin.js";
 
 // Ofertas do ML: núcleo em lib/ofertas-ml-core.js (o mesmo arquivo roda na VPS)
+import { salvarDia, preencherDias, diaBRT } from "../lib/ml-dia-agg.js";
 import { esperar, mlFetch, emParalelo, dadosDoItem, ofertasDoItem, montarOfertasML, gravarOfertas } from "../lib/ofertas-ml-core.js";
 import { montarDiaVendas, hojeSP, resumirNota } from "../lib/vendas-painel-core.js";
 import { lerRelatorioLiberacoes, COLUNAS_RELATORIO } from "../lib/saldo-mp-core.js";
@@ -1569,6 +1570,25 @@ Responda APENAS com JSON array:
     if (Object.keys(upd).length) await db.ref(`/promo_registro/${conta}`).update(upd);
     return Object.keys(upd).length;
   }
+  // ── Vendas por dia fechadas → Firebase (/ml_dia_tot, /ml_dia_agg). Roda de madrugada (puxado pelo cron das 00h30)
+  // e quando o OPS vê dias faltando. Preenche desde o 1º dia de 6 meses atrás, do mais recente pro mais antigo.
+  if (req.query.cron === "dia-agg" || req.query.action === "dia-agg") {
+    try {
+      const db = getDb(), out = {}, t0 = Date.now();
+      const d0 = new Date(); d0.setUTCMonth(d0.getUTCMonth() - 6); d0.setUTCDate(1);
+      const desde = d0.toISOString().slice(0, 10);
+      for (const conta of ["filial", "matriz"]) {
+        try {
+          const tok = await tokenMLDaConta(conta);
+          const uid = ((await db.ref(conta === "filial" ? "ml_token_filial" : "ml_token").once("value")).val() || {}).user_id;
+          if (!uid) { out[conta] = { erro: "sem user_id" }; continue; }
+          out[conta] = await preencherDias(db, tok, uid, desde, conta === "filial" ? 25e3 : Math.max(5e3, 52e3 - (Date.now() - t0)));
+        } catch (e) { out[conta] = { erro: e.message }; }
+      }
+      return res.json({ ok: true, ...out });
+    } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
+  }
+
   if (req.query.cron === "promo-registro") {
     try {
       const n = { filial: await registrarPromocoes("filial"), matriz: await registrarPromocoes("matriz") };
@@ -4251,6 +4271,8 @@ Respostas de treinamento anteriores: ${JSON.stringify(treinamento)}`;
   // Modo "checkPrices": cron diário que detecta mudanças de preço e registra no Firebase
   if (req.query.action === "checkPrices" || req.query.cron === "prices") {
     const FIREBASE_URL = process.env.FIREBASE_URL;
+    // O cron das 00h30 também dispara o fechamento das vendas do dia anterior (roda em outra chamada, com o próprio limite de tempo)
+    if (req.query.cron === "prices") { fetch(`https://${req.headers.host || "digoo-backend.vercel.app"}/api/ml-vendas?cron=dia-agg`).catch(() => {}); await esperar(1500); }
     try {
       const tokenRes = await fetch(`${FIREBASE_URL}/ml_token_filial.json`);
       const token = await tokenRes.json();
@@ -4676,8 +4698,7 @@ Respostas de treinamento anteriores: ${JSON.stringify(treinamento)}`;
       for (let d = brt(fromMs + 3 * 3600e3); d <= brt(toMs) && dias.length < 400; ) {
         dias.push(d); const x = new Date(d + "T12:00:00Z"); x.setUTCDate(x.getUTCDate() + 1); d = x.toISOString().slice(0, 10);
       }
-      const ontem = brt(Date.now() - 864e5);
-      const fechado = d => d < ontem;              // até anteontem não muda mais (fora cancelamentos raros)
+      const fechado = d => d < hojeBRT;            // dia que já acabou não muda mais (fora cancelamentos raros)
       const cacheRef = getDb().ref(`/ml_dia_agg/${userId}`);
       const cache = {};
       if (!skuFiltro) await Promise.all(dias.filter(fechado).map(async d => { const v = (await cacheRef.child(d).once("value")).val(); if (v) cache[d] = v; }));
@@ -4691,7 +4712,7 @@ Respostas de treinamento anteriores: ${JSON.stringify(treinamento)}`;
         const a = agregar(peds);
         somarAgg(d, a);
         if (skuFiltro) somarSku(peds);
-        else if (fechado(d)) cacheRef.child(d).set({ ...a, em: Date.now() }).catch(() => {});
+        else if (fechado(d)) salvarDia(getDb(), userId, d, a).catch(() => {});
       });
       totalOrders = totalPedidos;
     } else {
