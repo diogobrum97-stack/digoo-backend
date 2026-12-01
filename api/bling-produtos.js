@@ -1112,10 +1112,12 @@ export default async function handler(req, res) {
     const produtos = [];
     let pagina = 1;
     while (true) {
-      const resp = await fetch(
-        `https://api.bling.com.br/Api/v3/produtos?pagina=${pagina}&limite=100&situacao=A`,
-        { headers }
-      );
+      let resp;
+      for (let t = 0; t < 4; t++) {   // Bling limita ~3 req/s: espera e tenta de novo no 429
+        resp = await fetch(`https://api.bling.com.br/Api/v3/produtos?pagina=${pagina}&limite=100&situacao=A`, { headers });
+        if (resp.status !== 429) break;
+        await sleep(800 * (t + 1));
+      }
       if (!resp.ok) {
         const txt = await resp.text();
         return res.status(502).json({ erro: `Bling ${resp.status}`, detalhe: txt.slice(0, 500) });
@@ -1126,6 +1128,7 @@ export default async function handler(req, res) {
       produtos.push(...items);
       pagina++;
       if (items.length < 100) break;
+      await sleep(350);
     }
     const resultado = produtos
       .filter(p => p.codigo)
