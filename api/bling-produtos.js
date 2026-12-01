@@ -1133,6 +1133,8 @@ export default async function handler(req, res) {
         codigo: String(p.codigo).trim(),
         nome: p.nome || "",
         precoCusto: Number(p.precoCusto) || 0,
+        id: p.id || null,
+        formato: p.formato || null,
       }));
     return res.json({ ok: true, data: resultado, total: resultado.length });
   
