@@ -1576,7 +1576,8 @@ Responda APENAS com JSON array:
     try {
       const db = getDb(), out = {}, t0 = Date.now();
       const d0 = new Date(); d0.setUTCMonth(d0.getUTCMonth() - 6); d0.setUTCDate(1);
-      const desde = d0.toISOString().slice(0, 10);
+      const jan1 = `${new Date().getUTCFullYear()}-01-01`;   // cobre o ano todo (meta anual) ou 6 meses, o que vier antes
+      const desde = d0.toISOString().slice(0, 10) < jan1 ? d0.toISOString().slice(0, 10) : jan1;
       for (const conta of ["filial", "matriz"]) {
         try {
           const tok = await tokenMLDaConta(conta);
