@@ -1645,7 +1645,8 @@ Responda APENAS com JSON array:
       const conta = req.query.conta === "matriz" ? "matriz" : "filial";
       const db = getDb(), alvo = db.ref(`/ofertas_ml_custos/${conta}`);
       const salvo = (await alvo.once("value")).val();
-      if (salvo && req.query.refresh !== "1" && Date.now() - (salvo.ts || 0) < 12 * 60 * 60 * 1000) return res.json({ ok: true, ...salvo });
+      const salvoNovo = salvo && Object.values(salvo.itens || {}).some(x => x && x.un14 != null);   // cache antigo, sem vendas/dia: recalcula
+      if (salvo && salvoNovo && req.query.refresh !== "1" && Date.now() - (salvo.ts || 0) < 12 * 60 * 60 * 1000) return res.json({ ok: true, ...salvo });
       const DIA = 864e5, diaSP = (ts) => new Date(ts - 3 * 60 * 60 * 1000).toISOString().slice(0, 10);
       const dias = Array.from({ length: 14 }, (_, i) => diaSP(Date.now() - i * DIA));
       const FAIXAS = [0, 19, 49, 79, 100, 120, 150, 200];
