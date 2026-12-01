@@ -1655,10 +1655,12 @@ Responda APENAS com JSON array:
         const vendas = (await db.ref(`/vendas_dia/${conta}/${d}/vendas`).once("value")).val();
         for (const v of Object.values(vendas || {})) {
           const its = v?.itens || [];
+          // unidades vendidas nos 14 dias (todas as vendas, inclusive com mais de um item) → ritmo de vendas do anúncio
+          if (v?.status !== "cancelada") for (const x of its) if (x?.item_id) { const ax = acc[x.item_id] = acc[x.item_id] || { tarifas: [], fretes: {}, un: 0 }; ax.un = (ax.un || 0) + (Number(x.qtd) || 1); }
           if (its.length !== 1 || !(v.bruto > 0)) continue;
           const i = its[0], id = i.item_id;
           if (!id) continue;
-          const a = acc[id] = acc[id] || { tarifas: [], fretes: {} };
+          const a = acc[id] = acc[id] || { tarifas: [], fretes: {}, un: 0 };
           if (v.tarifa != null) a.tarifas.push(v.tarifa / v.bruto);
           if (v.frete != null && (i.qtd || 1) === 1) (a.fretes[faixaDe(i.preco_unit || v.bruto)] = a.fretes[faixaDe(i.preco_unit || v.bruto)] || []).push(v.frete);
         }
@@ -1668,6 +1670,7 @@ Responda APENAS com JSON array:
         const t = a.tarifas.filter(x => x > 0 && x < 0.3);
         itens[id] = {
           tarifa_pct: t.length ? Math.round(Math.max(...t) * 10000) / 10000 : null,
+          un14: a.un || 0,
           fretes: Object.fromEntries(Object.entries(a.fretes).map(([f, xs]) => [f, { media: Math.round(xs.reduce((s, x) => s + x, 0) / xs.length * 100) / 100, n: xs.length }])),
         };
       }
