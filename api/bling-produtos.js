@@ -789,7 +789,10 @@ export default async function handler(req, res) {
         transferenciasConfirmadasAntes = (await cResp.json()) || {};
       } catch (e) { /* segue sem o histórico */ }
 
+      // A complementar de IPI também sai com CFOP 6152: não é transferência
+      const ehComplementarNat = (n) => /complement/i.test(String(n || ""));
       const transferencias = Object.values(transferenciasConfirmadasAntes)
+        .filter(t => !ehComplementarNat(t.natureza))
         .filter(t => !dataInicial || !t.dataEmissao || (t.dataEmissao.slice(0, 10) >= dataInicial && t.dataEmissao.slice(0, 10) <= dataFinal));
       const debug = [];
       const notasPendentes = notas.filter(nf => !notasJaVerificadas[nf.id]);
@@ -815,7 +818,8 @@ export default async function handler(req, res) {
             debug.push({ id: nf.id, numero: nf.numero, naturezaId, naturezaNome, temCfop6152, naturezaBate, cfopsDaNota: itens.map(it => it.cfop) });
           }
 
-          if (temCfop6152 || naturezaBate) {
+          const ehComplementar = ehComplementarNat(naturezaNome) || String(corpo.finalidade ?? "") === "2";
+          if ((temCfop6152 || naturezaBate) && !ehComplementar) {
             const registro = {
               id: nf.id,
               numero: nf.numero || corpo.numero,
