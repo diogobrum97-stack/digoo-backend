@@ -398,6 +398,27 @@ export default async function handler(req, res) {
     }
 
 
+    // ── Situação de NFs no Bling (para desfazer o CMP de transferência cancelada) ──
+    // ?action=nf-situacao&numeros=021945,021946 → { ok, situacoes: { "021945": { situacao: 5, cancelada: false } } }
+    if (req.query.action === 'nf-situacao') {
+      const numeros = String(req.query.numeros || '').split(',').map(n => n.trim()).filter(Boolean).slice(0, 20);
+      const situacoes = {};
+      for (const numero of numeros) {
+        try {
+          const resp = await fetch(`https://api.bling.com.br/Api/v3/nfe?numero=${encodeURIComponent(numero)}&limite=5&tipo=1`, { headers });
+          const data = await resp.json().catch(() => ({}));
+          const nfs = (data.data || []).filter(n => String(n.numero).replace(/^0+/, '') === numero.replace(/^0+/, ''));
+          if (nfs.length) {
+            // 2 = cancelada no Bling v3; se houver mais de uma com o mesmo número, vale a mais recente
+            const nf = nfs.sort((a, b) => String(b.dataEmissao || '').localeCompare(String(a.dataEmissao || '')))[0];
+            situacoes[numero] = { situacao: nf.situacao, cancelada: Number(nf.situacao) === 2 };
+          }
+        } catch (_) {}
+        await sleep(350);
+      }
+      return res.json({ ok: true, situacoes });
+    }
+
     // ── Debug: ver estrutura de uma NF existente no Bling ──────────────────
     if (req.query.action === 'debug-nf' && req.query.numero) {
       const numero = req.query.numero;
