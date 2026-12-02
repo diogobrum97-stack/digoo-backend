@@ -2991,14 +2991,26 @@ Responda APENAS com JSON array:
         Accept: "application/json",
       };
 
-      // Busca pedidos pagos dos últimos X dias (máx 200)
-      const ordersResp = await fetch(
-        `https://api.mercadolibre.com/orders/search?seller=${meFrete.id}&order.status=paid&order.date_created.from=${encodeURIComponent(dataDe)}&sort=date_desc&limit=50`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      if (!ordersResp.ok) return res.status(ordersResp.status).json({ erro: "Erro ao buscar pedidos ML" });
-      const ordersData = await ordersResp.json();
-      const orders = ordersData.results || [];
+      // Pedidos pagos dos últimos X dias. Padrão: os 50 mais recentes.
+      // todos=1: pagina o período inteiro; skus=A,B: só pedidos com esses SKUs (filtra antes de buscar o frete)
+      const tInicio = Date.now();
+      const todos = req.query.todos === "1";
+      const filtroSkus = req.query.skus ? new Set(String(req.query.skus).split(",").map(x => x.trim().toUpperCase()).filter(Boolean)) : null;
+      let orders = [], offset = 0, parcial = false;
+      while (true) {
+        const ordersResp = await fetch(
+          `https://api.mercadolibre.com/orders/search?seller=${meFrete.id}&order.status=paid&order.date_created.from=${encodeURIComponent(dataDe)}&sort=date_desc&limit=50&offset=${offset}`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!ordersResp.ok) { if (!orders.length) return res.status(ordersResp.status).json({ erro: "Erro ao buscar pedidos ML" }); parcial = true; break; }
+        const ordersData = await ordersResp.json();
+        const pag = ordersData.results || [];
+        orders.push(...pag);
+        offset += 50;
+        if (!todos || pag.length < 50 || offset >= (ordersData.paging?.total || 0)) break;
+        if (Date.now() - tInicio > 20000) { parcial = true; break; }
+      }
+      if (filtroSkus) orders = orders.filter(o => (o.order_items || []).some(i => filtroSkus.has(String(i.item?.seller_sku || "").trim().toUpperCase())));
 
       // Para cada pedido, busca o envio e pega o list_cost (frete pago pelo vendedor)
       // Agrupa por SKU do item vendido
@@ -3014,6 +3026,7 @@ Responda APENAS com JSON array:
         // Pega shipment_id direto do pedido (sem chamada extra)
         const shipmentId = order.shipping?.id;
         if (!shipmentId) continue;
+        if (todos && Date.now() - tInicio > 45000) { parcial = true; break; }
 
         // Busca fees do shipment — campo que contém o custo real pago pelo vendedor
         await sleep(100);
@@ -3063,10 +3076,11 @@ Responda APENAS com JSON array:
           const valorItem = Number(item.unit_price || 0) * qty;
           const freteItem = totalValorPedido > 0 ? listCost * (valorItem / totalValorPedido) : listCost / itens.length;
 
-          // Busca SKU real do anúncio ML
-          await sleep(80);
-          let sku = null;
-          try {
+          // SKU: o pedido já traz seller_sku; só busca o anúncio se não vier
+          let sku = item.item?.seller_sku ? String(item.item.seller_sku).trim() : null;
+          if (filtroSkus && sku && !filtroSkus.has(sku.toUpperCase())) continue;
+          if (!sku) try {
+            await sleep(80);
             const itemResp = await fetch(
               `https://api.mercadolibre.com/items/${itemId}?attributes=id,seller_sku`,
               { headers: { Authorization: `Bearer ${token}` } }
@@ -3163,13 +3177,19 @@ Responda APENAS com JSON array:
       }
 
       // Salva no Firebase para uso na calculadora IPI
-      await fetch(`${process.env.FIREBASE_URL}/frete_medio_componentes.json`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dados: resultado, atualizadoEm: Date.now(), diasBase: diasAtras, pedidosAnalisados: orders.length })
-      });
+      // Com filtro de SKUs, só atualiza essas peças (PATCH) sem apagar o frete das outras
+      if (filtroSkus) {
+        await fetch(`${process.env.FIREBASE_URL}/frete_medio_componentes/dados.json`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(resultado) });
+        await fetch(`${process.env.FIREBASE_URL}/frete_medio_componentes.json`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ atualizadoEm: Date.now() }) });
+      } else {
+        await fetch(`${process.env.FIREBASE_URL}/frete_medio_componentes.json`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dados: resultado, atualizadoEm: Date.now(), diasBase: diasAtras, pedidosAnalisados: orders.length })
+        });
+      }
 
-      return res.json({ ok: true, resultado, pedidosAnalisados: orders.length, diasBase: diasAtras });
+      return res.json({ ok: true, resultado, pedidosAnalisados: orders.length, diasBase: diasAtras, parcial });
     } catch(e) {
       return res.status(500).json({ erro: e.message });
     }
