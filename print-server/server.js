@@ -12,7 +12,7 @@
  * Para mudar o comportamento: edite aqui, faça push, e clique "Atualizar código" no OPS.
  */
 import { initializeApp } from "firebase/app";
-import { getDatabase, ref, onChildAdded, onChildChanged, onValue, update, set, get } from "firebase/database";
+import { getDatabase, ref, onChildAdded, onChildChanged, onValue, update, set, get, runTransaction } from "firebase/database";
 import { getAuth, signInAnonymously } from "firebase/auth";
 import { execFile } from "child_process";
 import fs from "fs";
@@ -22,7 +22,8 @@ import { fileURLToPath } from "url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const VERSION = "3.0.0";
+const VERSION = "3.1.0";
+const INSTANCIA = `${os.hostname()}-${process.pid}-${Date.now().toString(36)}`;
 const FIREBASE_CONFIG = {
   apiKey: "AIzaSyBbaxrk7TXl9BiAZJzHwnJ6vI_LA5g-zzk",
   authDomain: "digoo-equipe.firebaseapp.com",
@@ -188,6 +189,19 @@ async function processarItem(order_id, data) {
   if (config.paused) { pendentesPausa.set(order_id, data); return; }
 
   processando.add(order_id);
+  // Reserva a etiqueta antes de imprimir: se houver dois servidores rodando (ou duas janelas),
+  // só um consegue passar de "aguardando" para "imprimindo" — o outro desiste. Nada sai em dobro.
+  try {
+    const r = await runTransaction(ref(db, `/fila_impressao/${order_id}`), cur => {
+      if (cur === null) return null;                              // cache vazio: o Firebase repete com o valor real
+      if (cur.status !== "aguardando") return;                   // já pego por outro: aborta
+      return { ...cur, status: "imprimindo", por: INSTANCIA, imprimindo_em: Date.now() };
+    }, { applyLocally: false });
+    if (!r.committed || r.snapshot.val()?.por !== INSTANCIA) { processando.delete(order_id); return; }
+  } catch (e) {
+    console.error(`Não consegui reservar ${order_id}:`, e.message);
+    processando.delete(order_id); return;
+  }
   queueSize++;
   console.log(`Processando ${order_id} (operador: ${data.operador || "—"})`);
   try {
