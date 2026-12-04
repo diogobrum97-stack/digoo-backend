@@ -1831,7 +1831,7 @@ Responda APENAS com JSON array:
         const nf = p?.nf, im = nf?.impostos;
         if (!nf || !Number(nf.numero) || !im) continue;
         const r = v => Math.round((Number(v) || 0) * 100) / 100;
-        pedidos[id] = { icms: r(im.icms), difal: r(im.difal), fcp: r(im.fcp), st: r(im.st), ipi: r(im.ipi), pis: r(im.pis), cofins: r(im.cofins) };
+        pedidos[id] = { nf: String(nf.id || nf.numero), icms: r(im.icms), difal: r(im.difal), fcp: r(im.fcp), st: r(im.st), ipi: r(im.ipi), pis: r(im.pis), cofins: r(im.cofins) };
       }
       const out = { pedidos, atualizado_em: Date.now() };
       await getDb().ref(`/vendas_impostos/${conta}/${data}`).set(out);
