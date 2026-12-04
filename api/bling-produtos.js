@@ -239,6 +239,92 @@ export default async function handler(req, res) {
       return res.json({ ok: true });
     }
 
+    // ── Impostos das notas de transferência Matriz → Filial (e complementares de IPI) de um mês ──
+    // ?action=transf-impostos&mes=2026-11 → { ok, parcial, notas: { id: { numero, tipo, data, valor, icms, ipi, cancelada } } }
+    // Cada nota é lida uma vez (detalhe + XML) e fica em /impostos_transf/{mes}; as que não são
+    // para a Filial ficam marcadas {x:1} para não serem abertas de novo.
+    if (req.query.action === 'transf-impostos') {
+      const mes = String(req.query.mes || '');
+      if (!/^\d{4}-\d{2}$/.test(mes)) return res.status(400).json({ ok: false, erro: 'mes=AAAA-MM' });
+      const FB = process.env.FIREBASE_URL;
+      const t0 = Date.now();
+      const CNPJ_FILIAL = '40981026000344', CONTATO_FILIAL = '16726789250';
+      const NAT_TRANSF = '15109130797', NAT_COMPL = '15109513361';
+      const ini = `${mes}-01`;
+      const fim = new Date(Date.UTC(+mes.slice(0, 4), +mes.slice(5, 7), 0)).toISOString().slice(0, 10);
+      let cache = {};
+      try { cache = (await (await fetch(`${FB}/impostos_transf/${mes}.json`)).json()) || {}; } catch (_) {}
+      const notas = [];
+      for (let pagina = 1; pagina <= 20; pagina++) {
+        const r = await fetch(`https://api.bling.com.br/Api/v3/nfe?pagina=${pagina}&limite=100&dataEmissaoInicial=${ini}&dataEmissaoFinal=${fim}&tipo=1`, { headers });
+        if (r.status === 429) { await sleep(1200); pagina--; continue; }
+        if (!r.ok) return res.status(502).json({ ok: false, erro: `Bling /nfe HTTP ${r.status}` });
+        const items = (await r.json()).data || [];
+        notas.push(...items);
+        if (items.length < 100) break;
+        await sleep(350);
+      }
+      const novos = {};
+      // situação muda (cancelamento): atualiza a das já lidas pela própria lista
+      for (const nf of notas) {
+        const c = cache[nf.id];
+        if (c && !c.x) {
+          const canc = Number(nf.situacao) === 2;
+          if (!!c.cancelada !== canc) { c.cancelada = canc; novos[nf.id] = c; }
+        }
+      }
+      const pendentes = notas.filter(nf => !cache[nf.id]).filter(nf => {
+        const doc = String(nf.contato?.numeroDocumento || '').replace(/\D/g, '');
+        const cid = String(nf.contato?.id || '');
+        const nat = String(nf.naturezaOperacao?.id || '');
+        if (nat === NAT_TRANSF || nat === NAT_COMPL || doc === CNPJ_FILIAL || cid === CONTATO_FILIAL) return true;
+        if (!doc && !cid && !nat) return true;   // lista sem esses campos: precisa abrir
+        novos[nf.id] = { x: 1 };
+        return false;
+      });
+      const num = (xml, tag) => { const m = xml.match(new RegExp(`<ICMSTot>[\\s\\S]*?<${tag}>([\\d.]+)</${tag}>`)); return m ? Number(m[1]) || 0 : 0; };
+      let parcial = false;
+      for (const nf of pendentes) {
+        if (Date.now() - t0 > 42000) { parcial = true; break; }
+        try {
+          const d = await fetch(`https://api.bling.com.br/Api/v3/nfe/${nf.id}`, { headers });
+          if (d.status === 429) { await sleep(1200); parcial = true; continue; }
+          if (!d.ok) continue;
+          const corpo = (await d.json()).data || {};
+          const doc = String(corpo.contato?.numeroDocumento || '').replace(/\D/g, '');
+          const itens = corpo.itens || [];
+          const nat = String(corpo.naturezaOperacao?.id || '');
+          const cfop6152 = itens.some(it => String(it.cfop || '').trim() === '6152');
+          const paraFilial = doc === CNPJ_FILIAL || String(corpo.contato?.id || '') === CONTATO_FILIAL;
+          if (!(paraFilial && (cfop6152 || nat === NAT_TRANSF || nat === NAT_COMPL))) { novos[nf.id] = { x: 1 }; await sleep(340); continue; }
+          let icms = 0, ipi = 0, valor = Number(corpo.valorNota || nf.valorNota || 0) || 0;
+          if (corpo.xml) {
+            try {
+              const xml = await (await fetch(corpo.xml)).text();
+              icms = num(xml, 'vICMS'); ipi = num(xml, 'vIPI'); valor = num(xml, 'vNF') || valor;
+            } catch (_) {}
+          }
+          const compl = nat === NAT_COMPL || String(corpo.finalidade ?? '') === '2' || String(corpo.finalidade ?? '') === '3';
+          novos[nf.id] = {
+            numero: String(nf.numero || corpo.numero || ''), tipo: compl ? 'compl' : 'transf',
+            data: String(nf.dataEmissao || corpo.dataEmissao || '').slice(0, 10),
+            valor: Math.round(valor * 100) / 100, icms: Math.round(icms * 100) / 100, ipi: Math.round(ipi * 100) / 100,
+            cancelada: Number(nf.situacao) === 2, semXml: corpo.xml ? null : true,
+          };
+        } catch (_) { parcial = true; }
+        await sleep(340);
+      }
+      const hojeBr = new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10);
+      if (!parcial && fim < hojeBr) novos._completo = Date.now();
+      if (Object.keys(novos).length) {
+        try { await fetch(`${FB}/impostos_transf/${mes}.json`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(novos) }); } catch (_) {}
+      }
+      const tudo = { ...cache, ...novos };
+      const out = {};
+      for (const [id, v] of Object.entries(tudo)) if (v && typeof v === 'object' && !v.x) out[id] = v;
+      return res.json({ ok: true, parcial, notas: out, faltam: parcial ? pendentes.filter(nf => !novos[nf.id]).length : 0 });
+    }
+
     // ── Debug: ver estrutura raw de um produto no Bling ──────────────────────
     // ── Extrair dados de NF para Contas a Pagar ──────────────────────────────
     if (req.query.action === 'extrair-nf-cp' && req.method === 'POST') {
