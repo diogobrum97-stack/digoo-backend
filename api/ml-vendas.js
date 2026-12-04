@@ -1842,12 +1842,14 @@ Responda APENAS com JSON array:
       const pedidos = {};
       for (const [id, p] of Object.entries(ped)) {
         const nf = p?.nf, im = nf?.impostos;
-        if (!nf || !Number(nf.numero) || !im) continue;
+        if (!nf || !Number(nf.numero)) continue;
         if (/cancel/i.test(String(nf.status || ""))) continue;   // nota cancelada não entra
+        // nota emitida mas sem o detalhe dos impostos: entra no faturamento, não nos impostos
+        if (!im) { pedidos[id] = { nf: String(nf.id || nf.numero), valor: Math.round((Number(nf.valor) || 0) * 100) / 100, semImp: true }; continue; }
         const r = v => Math.round((Number(v) || 0) * 100) / 100;
         pedidos[id] = { nf: String(nf.id || nf.numero), valor: r(nf.valor), icms: r(im.icms), difal: r(im.difal), fcp: r(im.fcp), st: r(im.st), ipi: r(im.ipi), pis: r(im.pis), cofins: r(im.cofins) };
       }
-      const out = { pedidos, atualizado_em: Date.now(), ...(parcial ? { parcial: true } : {}) };
+      const out = { v: 2, pedidos, atualizado_em: Date.now(), ...(parcial ? { parcial: true } : {}) };
       await getDb().ref(`/vendas_impostos/${conta}/${data}`).set(out);
       return res.json({ ok: true, ...out });
     } catch (e) {
