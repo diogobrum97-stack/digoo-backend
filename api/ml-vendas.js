@@ -1830,7 +1830,8 @@ Responda APENAS com JSON array:
       // Dia grande pode voltar parcial: o OPS chama de novo.
       let parcial = false;
       const resumoExiste = (await getDb().ref(`/vendas_dia/${conta}/${data}`).once("value")).exists();
-      if (!Object.keys(ped).length && !resumoExiste || req.query.montar === "1") {
+      // o resumo (/vendas_dia) só é gravado com o dia completo: sem ele, o cache pode estar pela metade
+      if (!resumoExiste || req.query.montar === "1") {
         const tk = await tokenMLDaConta(conta);
         const tkInfo = (await getDb().ref(conta === "filial" ? "ml_token_filial" : "ml_token").once("value")).val() || {};
         let uid = tkInfo.user_id;
