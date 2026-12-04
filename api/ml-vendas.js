@@ -1816,6 +1816,31 @@ Responda APENAS com JSON array:
     }
   }
 
+  // ── Impostos das notas de um dia, por pedido (margem líquida na aba Vendas) ──
+  // GET ?action=impostos-dia&conta=filial|matriz&data=AAAA-MM-DD
+  // Lê o detalhe que o painel de vendas já guardou de cada nota (/vendas_painel/{conta}/{data}/pedidos/{id}/nf)
+  // e grava um resumo pequeno em /vendas_impostos/{conta}/{data}: { pedidos: {id: {icms, difal, fcp, st, ipi, pis, cofins}}, atualizado_em }.
+  // Só entra pedido com nota emitida (número > 0). CBS/IBS de 2026 ficam de fora: são só teste, não se pagam.
+  if (req.query.action === "impostos-dia" && req.method === "GET") {
+    try {
+      const conta = req.query.conta === "matriz" ? "matriz" : "filial";
+      const data = /^\d{4}-\d{2}-\d{2}$/.test(req.query.data || "") ? req.query.data : hojeSP();
+      const ped = (await getDb().ref(`/vendas_painel/${conta}/${data}/pedidos`).once("value")).val() || {};
+      const pedidos = {};
+      for (const [id, p] of Object.entries(ped)) {
+        const nf = p?.nf, im = nf?.impostos;
+        if (!nf || !Number(nf.numero) || !im) continue;
+        const r = v => Math.round((Number(v) || 0) * 100) / 100;
+        pedidos[id] = { icms: r(im.icms), difal: r(im.difal), fcp: r(im.fcp), st: r(im.st), ipi: r(im.ipi), pis: r(im.pis), cofins: r(im.cofins) };
+      }
+      const out = { pedidos, atualizado_em: Date.now() };
+      await getDb().ref(`/vendas_impostos/${conta}/${data}`).set(out);
+      return res.json({ ok: true, ...out });
+    } catch (e) {
+      return res.status(500).json({ ok: false, error: e.message });
+    }
+  }
+
   // ── Saldo MP (aba Mercado Livre → Saldo MP) ──
   // GET ?action=saldo-mp&conta=filial|matriz&de=AAAA-MM-DD&ate=AAAA-MM-DD[&novo=1]
   // Pede ao Mercado Pago o relatório de liberações do período (extrato oficial do saldo disponível),
