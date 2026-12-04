@@ -1825,15 +1825,29 @@ Responda APENAS com JSON array:
     try {
       const conta = req.query.conta === "matriz" ? "matriz" : "filial";
       const data = /^\d{4}-\d{2}-\d{2}$/.test(req.query.data || "") ? req.query.data : hojeSP();
-      const ped = (await getDb().ref(`/vendas_painel/${conta}/${data}/pedidos`).once("value")).val() || {};
+      let ped = (await getDb().ref(`/vendas_painel/${conta}/${data}/pedidos`).once("value")).val() || {};
+      // Dia ainda não montado (ninguém abriu em Vendas): monta agora, igual ao painel-vendas.
+      // Dia grande pode voltar parcial: o OPS chama de novo.
+      let parcial = false;
+      const resumoExiste = (await getDb().ref(`/vendas_dia/${conta}/${data}`).once("value")).exists();
+      if (!Object.keys(ped).length && !resumoExiste || req.query.montar === "1") {
+        const tk = await tokenMLDaConta(conta);
+        const tkInfo = (await getDb().ref(conta === "filial" ? "ml_token_filial" : "ml_token").once("value")).val() || {};
+        let uid = tkInfo.user_id;
+        if (!uid) { const me = await (await mlFetch("https://api.mercadolibre.com/users/me", tk)).json(); uid = me.id; }
+        const resumo = await montarDiaVendas({ db: getDb(), token: tk, uid, conta, data, mlFetch, emParalelo, limiteMs: 35e3, origem: "backend" });
+        parcial = !!resumo?.parcial;
+        ped = (await getDb().ref(`/vendas_painel/${conta}/${data}/pedidos`).once("value")).val() || {};
+      }
       const pedidos = {};
       for (const [id, p] of Object.entries(ped)) {
         const nf = p?.nf, im = nf?.impostos;
         if (!nf || !Number(nf.numero) || !im) continue;
+        if (/cancel/i.test(String(nf.status || ""))) continue;   // nota cancelada não entra
         const r = v => Math.round((Number(v) || 0) * 100) / 100;
-        pedidos[id] = { nf: String(nf.id || nf.numero), icms: r(im.icms), difal: r(im.difal), fcp: r(im.fcp), st: r(im.st), ipi: r(im.ipi), pis: r(im.pis), cofins: r(im.cofins) };
+        pedidos[id] = { nf: String(nf.id || nf.numero), valor: r(nf.valor), icms: r(im.icms), difal: r(im.difal), fcp: r(im.fcp), st: r(im.st), ipi: r(im.ipi), pis: r(im.pis), cofins: r(im.cofins) };
       }
-      const out = { pedidos, atualizado_em: Date.now() };
+      const out = { pedidos, atualizado_em: Date.now(), ...(parcial ? { parcial: true } : {}) };
       await getDb().ref(`/vendas_impostos/${conta}/${data}`).set(out);
       return res.json({ ok: true, ...out });
     } catch (e) {
