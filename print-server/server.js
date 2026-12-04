@@ -19,10 +19,11 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import { fileURLToPath } from "url";
+import net from "net";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const VERSION = "3.1.0";
+const VERSION = "3.2.0";
 const INSTANCIA = `${os.hostname()}-${process.pid}-${Date.now().toString(36)}`;
 const FIREBASE_CONFIG = {
   apiKey: "AIzaSyBbaxrk7TXl9BiAZJzHwnJ6vI_LA5g-zzk",
@@ -61,6 +62,23 @@ process.on("SIGINT", () => console.warn("Ctrl+C ignorado — feche a janela para
 
 console.log(`[digoo-print-server ${VERSION}] Iniciando em ${os.hostname()}`);
 if (!fs.existsSync(SUMATRA)) console.error(`SumatraPDF não encontrado em ${SUMATRA} — impressão não vai funcionar`);
+
+// ── Um servidor só por PC ─────────────────────────────────────────────────────
+// Segura uma porta local: se já tem outro servidor rodando (abriram o iniciar de novo), este fica
+// parado esperando, sem imprimir nada. Se o outro cair, este assume. (Não sai do processo para o
+// launcher não achar que a versão nova está com defeito.)
+const PORTA_TRAVA = 47811;
+const travar = () => new Promise(res => {
+  const srv = net.createServer();
+  srv.once("error", () => res(null));
+  srv.listen(PORTA_TRAVA, "127.0.0.1", () => res(srv));
+});
+let trava = await travar();
+if (!trava) {
+  console.warn("Já tem outro digoo-print-server rodando neste PC — este fica parado (não imprime) até o outro fechar.");
+  while (!(trava = await travar())) await new Promise(r => setTimeout(r, 30000));
+  console.log("O outro servidor fechou — assumindo a impressão.");
+}
 
 // ── Firebase ──────────────────────────────────────────────────────────────────
 const app = initializeApp(FIREBASE_CONFIG);
