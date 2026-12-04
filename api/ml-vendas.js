@@ -1850,7 +1850,7 @@ Responda APENAS com JSON array:
         const r = v => Math.round((Number(v) || 0) * 100) / 100;
         pedidos[id] = { nf: String(nf.id || nf.numero), valor: r(nf.valor), icms: r(im.icms), difal: r(im.difal), fcp: r(im.fcp), st: r(im.st), ipi: r(im.ipi), pis: r(im.pis), cofins: r(im.cofins) };
       }
-      const out = { v: 2, pedidos, atualizado_em: Date.now(), ...(parcial ? { parcial: true } : {}) };
+      const out = { v: 3, pedidos, atualizado_em: Date.now(), ...(parcial ? { parcial: true } : {}) };
       await getDb().ref(`/vendas_impostos/${conta}/${data}`).set(out);
       return res.json({ ok: true, ...out });
     } catch (e) {
