@@ -1586,6 +1586,15 @@ Responda APENAS com JSON array:
           out[conta] = await preencherDias(db, tok, uid, desde, conta === "filial" ? 25e3 : Math.max(5e3, 52e3 - (Date.now() - t0)));
         } catch (e) { out[conta] = { erro: e.message }; }
       }
+      // Painel Fiscal: o dia que fechou já amanhece com as notas e os impostos prontos
+      if (req.query.cron === "dia-agg") {
+        const host = req.headers.host || "digoo-backend.vercel.app";
+        for (const n of [1, 2]) {
+          const dia = new Date(Date.now() - 3 * 3600e3 - n * 864e5).toISOString().slice(0, 10);
+          for (const conta of ["filial", "matriz"]) fetch(`https://${host}/api/ml-vendas?action=impostos-dia&conta=${conta}&data=${dia}&montar=1&cadeia=1`).catch(() => {});
+        }
+        await new Promise(ok => setTimeout(ok, 2000));
+      }
       return res.json({ ok: true, ...out });
     } catch (e) { return res.status(500).json({ ok: false, error: e.message }); }
   }
@@ -1829,16 +1838,43 @@ Responda APENAS com JSON array:
       // Dia ainda não montado (ninguém abriu em Vendas): monta agora, igual ao painel-vendas.
       // Dia grande pode voltar parcial: o OPS chama de novo.
       let parcial = false;
-      const resumoExiste = (await getDb().ref(`/vendas_dia/${conta}/${data}`).once("value")).exists();
+      const t0 = Date.now();
       // o resumo (/vendas_dia) só é gravado com o dia completo: sem ele, o cache pode estar pela metade
-      if (!resumoExiste || req.query.montar === "1") {
-        const tk = await tokenMLDaConta(conta);
+      const resumoExiste = (await getDb().ref(`/vendas_dia/${conta}/${data}`).once("value")).exists();
+      let tk = null, uid = null;
+      const credenciais = async () => {
+        if (tk) return;
+        tk = await tokenMLDaConta(conta);
         const tkInfo = (await getDb().ref(conta === "filial" ? "ml_token_filial" : "ml_token").once("value")).val() || {};
-        let uid = tkInfo.user_id;
+        uid = tkInfo.user_id;
         if (!uid) { const me = await (await mlFetch("https://api.mercadolibre.com/users/me", tk)).json(); uid = me.id; }
-        const resumo = await montarDiaVendas({ db: getDb(), token: tk, uid, conta, data, mlFetch, emParalelo, limiteMs: 35e3, origem: "backend" });
+      };
+      if (!resumoExiste || req.query.montar === "1") {
+        await credenciais();
+        const resumo = await montarDiaVendas({ db: getDb(), token: tk, uid, conta, data, mlFetch, emParalelo, limiteMs: 30e3, origem: "backend" });
         parcial = !!resumo?.parcial;
         ped = (await getDb().ref(`/vendas_painel/${conta}/${data}/pedidos`).once("value")).val() || {};
+      }
+      // Pedido sem nota guardada: o painel de vendas só procura a nota por 5 dias, então dia antigo
+      // montado antes de a nota sair fica sem ela. Busca aqui (sem limite de idade) e guarda no cache.
+      // Pedido que o ML diz não ter nota fica marcado (nf_sem) para não procurar de novo.
+      const semNota = Object.entries(ped).filter(([, p]) => p && p.status !== "cancelled" && !Number(p.nf?.numero) && !p.nf_sem);
+      if (semNota.length && !parcial) {
+        await credenciais();
+        const achadas = {};
+        await emParalelo(semNota, 6, async ([id]) => {
+          if (Date.now() - t0 > 40e3) { parcial = true; return; }
+          try {
+            const r = await mlFetch(`https://api.mercadolibre.com/users/${uid}/invoices/orders/${id}`, tk);
+            if (r.status === 404) { achadas[id] = { nf_sem: true }; return; }
+            if (!r.ok) return;
+            const nf = resumirNota(await r.json());
+            if (Number(nf?.numero)) achadas[id] = { nf, nf_tentou_em: Date.now() };
+          } catch (_) {}
+        });
+        const upd = {};
+        for (const [id, v] of Object.entries(achadas)) { for (const [f, x] of Object.entries(v)) upd[`${id}/${f}`] = x; ped[id] = { ...ped[id], ...v }; }
+        if (Object.keys(upd).length) await getDb().ref(`/vendas_painel/${conta}/${data}/pedidos`).update(JSON.parse(JSON.stringify(upd)));
       }
       const pedidos = {};
       for (const [id, p] of Object.entries(ped)) {
@@ -1852,6 +1888,12 @@ Responda APENAS com JSON array:
       }
       const out = { v: 3, pedidos, atualizado_em: Date.now(), ...(parcial ? { parcial: true } : {}) };
       await getDb().ref(`/vendas_impostos/${conta}/${data}`).set(out);
+      // modo cadeia (cron da madrugada): dia grande continua sozinho até completar
+      const elo = Number(req.query.cadeia || 0);
+      if (parcial && elo > 0 && elo < 10) {
+        fetch(`https://${req.headers.host || "digoo-backend.vercel.app"}/api/ml-vendas?action=impostos-dia&conta=${conta}&data=${data}&montar=1&cadeia=${elo + 1}`).catch(() => {});
+        await new Promise(ok => setTimeout(ok, 1500));
+      }
       return res.json({ ok: true, ...out });
     } catch (e) {
       return res.status(500).json({ ok: false, error: e.message });
