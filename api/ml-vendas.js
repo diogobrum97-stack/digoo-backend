@@ -1849,7 +1849,7 @@ Responda APENAS com JSON array:
         uid = tkInfo.user_id;
         if (!uid) { const me = await (await mlFetch("https://api.mercadolibre.com/users/me", tk)).json(); uid = me.id; }
       };
-      if (!resumoExiste || req.query.montar === "1") {
+      if (!resumoExiste) {   // dia completo já montado não é refeito (só busca as notas que faltam, abaixo)
         await credenciais();
         const resumo = await montarDiaVendas({ db: getDb(), token: tk, uid, conta, data, mlFetch, emParalelo, limiteMs: 30e3, origem: "backend" });
         parcial = !!resumo?.parcial;
