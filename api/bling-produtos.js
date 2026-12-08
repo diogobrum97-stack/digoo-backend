@@ -325,6 +325,87 @@ export default async function handler(req, res) {
       return res.json({ ok: true, parcial, notas: out, faltam: parcial ? pendentes.filter(nf => !novos[nf.id]).length : 0 });
     }
 
+    // ── Despesas (contas a pagar do Bling) de um mês, por competência ──
+    // ?action=despesas-mes&mes=2026-11 → { ok, parcial, faltam, contas: [{ id, valor, venc, comp, cat, hist, sit, contato }], categorias: [{ id, nome, pai, tipo }] }
+    // A lista do Bling não traz categoria/competência: cada conta é aberta uma vez e fica em /despesas_bling/itens/{id}.
+    if (req.query.action === 'despesas-mes') {
+      const mes = String(req.query.mes || '');
+      if (!/^\d{4}-\d{2}$/.test(mes)) return res.status(400).json({ ok: false, erro: 'mes=AAAA-MM' });
+      const FB = process.env.FIREBASE_URL;
+      const t0 = Date.now();
+      const mesMais = n => { const d = new Date(Date.UTC(+mes.slice(0, 4), +mes.slice(5, 7) - 1 + n, 1)); return d.toISOString().slice(0, 10); };
+      const ini = mesMais(-1);                                                    // competência costuma vencer até 1 mês antes/depois
+      const fim = new Date(Date.UTC(+mes.slice(0, 4), +mes.slice(5, 7) + 1, 0)).toISOString().slice(0, 10);
+      const lerFb = async p => { try { return (await (await fetch(`${FB}${p}.json`)).json()) || null; } catch (_) { return null; } };
+      // categorias (1x por dia)
+      let cats = await lerFb('/despesas_bling/categorias');
+      if (!cats?.lista || Date.now() - (cats.em || 0) > 864e5) {
+        const lista = [];
+        for (let pagina = 1; pagina <= 10; pagina++) {
+          const r = await fetch(`https://api.bling.com.br/Api/v3/categorias/receitas-despesas?pagina=${pagina}&limite=100`, { headers });
+          if (r.status === 429) { await sleep(1200); pagina--; continue; }
+          if (!r.ok) break;
+          const items = (await r.json()).data || [];
+          lista.push(...items.map(c => ({ id: String(c.id), nome: c.descricao || '', pai: c.idCategoriaPai ? String(c.idCategoriaPai) : null, tipo: c.tipo ?? null })));
+          if (items.length < 100) break;
+          await sleep(350);
+        }
+        if (lista.length) {
+          cats = { em: Date.now(), lista };
+          try { await fetch(`${FB}/despesas_bling/categorias.json`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cats) }); } catch (_) {}
+        }
+      }
+      const cache = (await lerFb('/despesas_bling/itens')) || {};
+      const contas = [];
+      for (let pagina = 1; pagina <= 30; pagina++) {
+        const r = await fetch(`https://api.bling.com.br/Api/v3/contas/pagar?pagina=${pagina}&limite=100&dataVencimentoInicial=${ini}&dataVencimentoFinal=${fim}`, { headers });
+        if (r.status === 429) { await sleep(1200); pagina--; continue; }
+        if (!r.ok) return res.status(502).json({ ok: false, erro: `Bling /contas/pagar HTTP ${r.status}` });
+        const items = (await r.json()).data || [];
+        contas.push(...items);
+        if (items.length < 100) break;
+        await sleep(350);
+      }
+      const novos = {};
+      let parcial = false, faltam = 0;
+      for (const c of contas) {
+        const id = String(c.id), velho = cache[id];
+        const valor = Number(c.valor) || 0, sit = Number(c.situacao) || null, venc = String(c.vencimento || '').slice(0, 10);
+        if (velho && velho.valor === valor && velho.venc === venc) {
+          if (velho.sit !== sit) novos[id] = { ...velho, sit };
+          continue;
+        }
+        if (Date.now() - t0 > 40000) { parcial = true; faltam++; continue; }
+        try {
+          const d = await fetch(`https://api.bling.com.br/Api/v3/contas/pagar/${id}`, { headers });
+          if (d.status === 429) { await sleep(1200); parcial = true; faltam++; continue; }
+          if (!d.ok) { parcial = true; faltam++; continue; }
+          const x = (await d.json()).data || {};
+          novos[id] = {
+            valor, venc, sit,
+            comp: String(x.competencia || '').slice(0, 7) || null,
+            cat: x.categoria?.id ? String(x.categoria.id) : null,
+            hist: String(x.historico || '').slice(0, 140),
+            contato: x.contato?.nome || null,
+            doc: x.numeroDocumento || null,
+          };
+        } catch (_) { parcial = true; faltam++; }
+        await sleep(340);
+      }
+      if (Object.keys(novos).length) {
+        try { await fetch(`${FB}/despesas_bling/itens.json`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(novos) }); } catch (_) {}
+      }
+      const tudo = { ...cache, ...novos };
+      const out = [];
+      for (const c of contas) {
+        const id = String(c.id), v = tudo[id];
+        if (!v || v.sit === 5) continue;                                         // 5 = cancelada
+        if ((v.comp || v.venc.slice(0, 7)) !== mes) continue;
+        out.push({ id, ...v });
+      }
+      return res.json({ ok: true, parcial, faltam, contas: out, categorias: cats?.lista || [] });
+    }
+
     // ── Debug: ver estrutura raw de um produto no Bling ──────────────────────
     // ── Extrair dados de NF para Contas a Pagar ──────────────────────────────
     if (req.query.action === 'extrair-nf-cp' && req.method === 'POST') {

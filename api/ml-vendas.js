@@ -1905,6 +1905,58 @@ Responda APENAS com JSON array:
   // Pede ao Mercado Pago o relatório de liberações do período (extrato oficial do saldo disponível),
   // acompanha até ficar pronto, baixa e agrupa. Estado em /saldo_mp/{conta}/{de}_{ate}.
   // Respostas: { status: "gerando" } (o OPS chama de novo em ~15s) | { status: "pronto", resultado } | { status: "erro" }
+  // ── Custo de publicidade (Mercado Ads · Product Ads) de um período ──
+  // ?action=ads-custo&conta=filial&de=AAAA-MM-DD&ate=AAAA-MM-DD → { ok, custo, campanhas }
+  // Soma metrics.cost de todas as campanhas do anunciante. Período fechado fica em /ads_custo/{conta}/{de}_{ate}.
+  if (req.query.action === "ads-custo" && req.method === "GET") {
+    try {
+      const conta = req.query.conta === "matriz" ? "matriz" : "filial";
+      const dataOk = d => /^\d{4}-\d{2}-\d{2}$/.test(d || "");
+      const de = req.query.de, ate = req.query.ate;
+      if (!dataOk(de) || !dataOk(ate) || ate < de) return res.status(400).json({ ok: false, erro: "passe de= e ate= (AAAA-MM-DD)" });
+      const hojeBr = new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10);
+      const cacheRef = getDb().ref(`/ads_custo/${conta}/${de}_${ate}`);
+      const cache = (await cacheRef.once("value")).val();
+      if (cache?.ok && (ate < hojeBr) && req.query.novo !== "1") return res.json(cache);
+      const tk = await tokenMLDaConta(conta);
+      const tkInfo = (await getDb().ref(conta === "filial" ? "ml_token_filial" : "ml_token").once("value")).val() || {};
+      const H = v => ({ Authorization: `Bearer ${tk}`, "Api-Version": String(v) });
+      const ra = await fetch(`https://api.mercadolibre.com/advertising/advertisers?product_id=PADS${tkInfo.user_id ? `&user_id=${tkInfo.user_id}` : ""}`, { headers: H(1) });
+      const ja = await ra.json().catch(() => ({}));
+      if (!ra.ok) return res.json({ ok: false, erro: `anunciante: HTTP ${ra.status}`, detalhe: JSON.stringify(ja).slice(0, 200) });
+      const advs = (ja.advertisers || []).filter(a => !a.site_id || a.site_id === "MLB");
+      if (!advs.length) { const out = { ok: true, custo: 0, campanhas: 0, sem_ads: true, atualizado_em: Date.now() }; if (ate < hojeBr) await cacheRef.set(out); return res.json(out); }
+      let custo = 0, campanhas = 0;
+      // a API aceita no máximo 90 dias por consulta
+      const janelas = [];
+      for (let ini = de; ini <= ate;) {
+        const f = new Date(`${ini}T12:00:00Z`); f.setUTCDate(f.getUTCDate() + 89);
+        const fim = f.toISOString().slice(0, 10) < ate ? f.toISOString().slice(0, 10) : ate;
+        janelas.push([ini, fim]);
+        const p = new Date(`${fim}T12:00:00Z`); p.setUTCDate(p.getUTCDate() + 1); ini = p.toISOString().slice(0, 10);
+      }
+      for (const adv of advs) {
+        for (const [d1, d2] of janelas) {
+          for (let offset = 0; offset < 2000; offset += 50) {
+            const url = `https://api.mercadolibre.com/advertising/advertisers/${adv.advertiser_id}/product_ads/campaigns?limit=50&offset=${offset}&date_from=${d1}&date_to=${d2}&metrics=cost`;
+            let r = await fetch(url, { headers: H(2) });
+            if (r.status === 429) { await esperar(1500); r = await fetch(url, { headers: H(2) }); }
+            const j = await r.json().catch(() => ({}));
+            if (!r.ok) return res.json({ ok: false, erro: `campanhas: HTTP ${r.status}`, detalhe: JSON.stringify(j).slice(0, 200) });
+            const lista = j.results || [];
+            for (const c of lista) { custo += Number(c.metrics?.cost) || 0; if (Number(c.metrics?.cost) > 0) campanhas++; }
+            if (lista.length < 50) break;
+          }
+        }
+      }
+      const out = { ok: true, custo: Math.round(custo * 100) / 100, campanhas, atualizado_em: Date.now() };
+      if (ate < hojeBr) await cacheRef.set(out);
+      return res.json(out);
+    } catch (e) {
+      return res.status(500).json({ ok: false, erro: e.message });
+    }
+  }
+
   if (req.query.action === "saldo-mp" && req.method === "GET") {
     try {
       const conta = req.query.conta === "matriz" ? "matriz" : "filial";
