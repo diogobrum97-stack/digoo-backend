@@ -1923,7 +1923,8 @@ Responda APENAS com JSON array:
       const H = v => ({ Authorization: `Bearer ${tk}`, "Api-Version": String(v) });
       const ra = await fetch(`https://api.mercadolibre.com/advertising/advertisers?product_id=PADS${tkInfo.user_id ? `&user_id=${tkInfo.user_id}` : ""}`, { headers: H(1) });
       const ja = await ra.json().catch(() => ({}));
-      if (!ra.ok) return res.json({ ok: false, erro: `anunciante: HTTP ${ra.status}`, detalhe: JSON.stringify(ja).slice(0, 200) });
+      if (ra.status === 404) { const out = { ok: true, custo: 0, campanhas: 0, sem_ads: true, atualizado_em: Date.now() }; if (ate < hojeBr) await cacheRef.set(out); return res.json(out); }
+      if (!ra.ok) return res.json({ ok: false, erro: `anunciante: HTTP ${ra.status}`, detalhe: String(ja.message || ja.error || JSON.stringify(ja)).slice(0, 160) });
       const advs = (ja.advertisers || []).filter(a => !a.site_id || a.site_id === "MLB");
       if (!advs.length) { const out = { ok: true, custo: 0, campanhas: 0, sem_ads: true, atualizado_em: Date.now() }; if (ate < hojeBr) await cacheRef.set(out); return res.json(out); }
       let custo = 0, campanhas = 0;
@@ -1935,18 +1936,33 @@ Responda APENAS com JSON array:
         janelas.push([ini, fim]);
         const p = new Date(`${fim}T12:00:00Z`); p.setUTCDate(p.getUTCDate() + 1); ini = p.toISOString().slice(0, 10);
       }
+      // Caminho atual da doc (Product Ads para Catálogo e User Products): /advertising/{SITE}/advertisers/{id}/product_ads/campaigns/search
+      // com metrics_summary=true; os antigos ficam de reserva. Janela de no máximo 90 dias.
+      const caminhos = adv => [
+        `https://api.mercadolibre.com/advertising/${adv.site_id || "MLB"}/advertisers/${adv.advertiser_id}/product_ads/campaigns/search`,
+        `https://api.mercadolibre.com/marketplace/advertising/${adv.site_id || "MLB"}/advertisers/${adv.advertiser_id}/product_ads/campaigns/search`,
+        `https://api.mercadolibre.com/advertising/advertisers/${adv.advertiser_id}/product_ads/campaigns`,
+      ];
+      const tentativas = [];
       for (const adv of advs) {
         for (const [d1, d2] of janelas) {
-          for (let offset = 0; offset < 2000; offset += 50) {
-            const url = `https://api.mercadolibre.com/advertising/advertisers/${adv.advertiser_id}/product_ads/campaigns?limit=50&offset=${offset}&date_from=${d1}&date_to=${d2}&metrics=cost`;
-            let r = await fetch(url, { headers: H(2) });
-            if (r.status === 429) { await esperar(1500); r = await fetch(url, { headers: H(2) }); }
-            const j = await r.json().catch(() => ({}));
-            if (!r.ok) return res.json({ ok: false, erro: `campanhas: HTTP ${r.status}`, detalhe: JSON.stringify(j).slice(0, 200) });
-            const lista = j.results || [];
-            for (const c of lista) { custo += Number(c.metrics?.cost) || 0; if (Number(c.metrics?.cost) > 0) campanhas++; }
-            if (lista.length < 50) break;
+          let lido = false;
+          for (const base of caminhos(adv)) {
+            let soma = 0, ok = true;
+            for (let offset = 0; offset < 5000; offset += 50) {
+              const url = `${base}?limit=50&offset=${offset}&date_from=${d1}&date_to=${d2}&metrics=cost&metrics_summary=true`;
+              let r = await fetch(url, { headers: H(2) });
+              if (r.status === 429) { await esperar(1500); r = await fetch(url, { headers: H(2) }); }
+              const j = await r.json().catch(() => ({}));
+              if (!r.ok) { ok = false; tentativas.push(`${base.replace("https://api.mercadolibre.com", "")} → HTTP ${r.status} ${String(j.message || j.error || "").slice(0, 80)}`); break; }
+              if (offset === 0 && j.metrics_summary && j.metrics_summary.cost != null) { soma = Number(j.metrics_summary.cost) || 0; campanhas += j.paging?.total || 0; break; }
+              const lista = j.results || [];
+              for (const c of lista) { soma += Number(c.metrics?.cost) || 0; if (Number(c.metrics?.cost) > 0) campanhas++; }
+              if (lista.length < 50) break;
+            }
+            if (ok) { custo += soma; lido = true; break; }
           }
+          if (!lido) return res.json({ ok: false, erro: "o ML recusou a leitura do Ads", detalhe: tentativas.slice(-3).join(" | ") });
         }
       }
       const out = { ok: true, custo: Math.round(custo * 100) / 100, campanhas, atualizado_em: Date.now() };
