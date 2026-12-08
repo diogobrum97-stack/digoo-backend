@@ -360,7 +360,7 @@ export default async function handler(req, res) {
       for (let pagina = 1; pagina <= 30; pagina++) {
         const r = await fetch(`https://api.bling.com.br/Api/v3/contas/pagar?pagina=${pagina}&limite=100&dataVencimentoInicial=${ini}&dataVencimentoFinal=${fim}`, { headers });
         if (r.status === 429) { await sleep(1200); pagina--; continue; }
-        if (!r.ok) return res.status(502).json({ ok: false, erro: `Bling /contas/pagar HTTP ${r.status}` });
+        if (!r.ok) return res.json({ ok: false, erro: `Bling /contas/pagar HTTP ${r.status}` });
         const items = (await r.json()).data || [];
         contas.push(...items);
         if (items.length < 100) break;
