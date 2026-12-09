@@ -1909,6 +1909,8 @@ Responda APENAS com JSON array:
   // ?action=ads-custo&conta=filial&de=AAAA-MM-DD&ate=AAAA-MM-DD → { ok, custo, campanhas }
   // Soma metrics.cost de todas as campanhas do anunciante. Período fechado fica em /ads_custo/{conta}/{de}_{ate}.
   if (req.query.action === "ads-custo" && req.method === "GET") {
+    const t0 = Date.now();
+    const esperar = ms => new Promise(ok => setTimeout(ok, ms));
     try {
       const conta = req.query.conta === "matriz" ? "matriz" : "filial";
       const dataOk = d => /^\d{4}-\d{2}-\d{2}$/.test(d || "");
@@ -1949,16 +1951,19 @@ Responda APENAS com JSON array:
           let lido = false;
           for (const base of caminhos(adv)) {
             let soma = 0, ok = true;
+            const vistos = new Set();
             for (let offset = 0; offset < 5000; offset += 50) {
+              if (Date.now() - t0 > 45000) { ok = false; tentativas.push("demorou demais lendo as campanhas"); break; }
               const url = `${base}?limit=50&offset=${offset}&date_from=${d1}&date_to=${d2}&metrics=cost&metrics_summary=true`;
               let r = await fetch(url, { headers: H(2) });
               if (r.status === 429) { await esperar(1500); r = await fetch(url, { headers: H(2) }); }
               const j = await r.json().catch(() => ({}));
               if (!r.ok) { ok = false; tentativas.push(`${base.replace("https://api.mercadolibre.com", "")} → HTTP ${r.status} ${String(j.message || j.error || "").slice(0, 80)}`); break; }
               if (offset === 0 && j.metrics_summary && j.metrics_summary.cost != null) { soma = Number(j.metrics_summary.cost) || 0; campanhas += j.paging?.total || 0; break; }
-              const lista = j.results || [];
+              const lista = (j.results || []).filter(c => { const id = c.id ?? c.campaign_id; if (id == null) return true; if (vistos.has(id)) return false; vistos.add(id); return true; });
               for (const c of lista) { soma += Number(c.metrics?.cost) || 0; if (Number(c.metrics?.cost) > 0) campanhas++; }
-              if (lista.length < 50) break;
+              const total = Number(j.paging?.total);
+              if (lista.length < 50 || (total > 0 && offset + 50 >= total)) break;   // fim (ou a API repetiu a página)
             }
             if (ok) { custo += soma; lido = true; break; }
           }
